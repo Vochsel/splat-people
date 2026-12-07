@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Splat People</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #0d0d0f; color: #eee; font: 14px system-ui, sans-serif; overflow: hidden; }
+    canvas { display: block; }
+    #ui { position: fixed; left: 16px; right: 16px; bottom: 16px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    button { background: #1f1f24; color: #eee; border: 1px solid #333; border-radius: 999px; padding: 8px 14px; cursor: pointer; }
+    button.on { background: #eee; color: #111; }
+    #status { position: fixed; top: 16px; left: 16px; opacity: .7; }
+  </style>
+</head>
+<body>
+  <div id="status">Loading…</div>
+  <div id="ui"><button id="spin" class="on">Auto-rotate</button><button id="face">Face</button><span id="list"></span><a href="/runs.html" style="margin-left:auto;color:#f5d76e">Runs →</a></div>
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

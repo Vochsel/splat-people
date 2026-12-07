@@ -1,0 +1,8 @@
+.env
+.venv/
+out/
+node_modules/
+viewer/dist/
+viewer/public/splats/
+__pycache__/
+experiments/models/

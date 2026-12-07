@@ -1,0 +1,111 @@
+# splat-people
+
+One image of a person in, a 3D Gaussian splat you can orbit out.
+
+```
+prompt ──image model──▶ front.png ──HumanOrbit──▶ 360° orbit + cameras ──gsplat──▶ person.ply
+```
+
+The write-up, with interactive results and everything that didn't work:
+[Splatting humans](https://vochsel.com/blog/2026-11-11).
+
+## How it works
+
+A splat needs lots of photos of the same thing from known angles. For someone who doesn't exist, a video model
+makes them up. The catch is that it makes up a slightly different person every frame, and the splat can only be
+as sharp as those frames agree with each other.
+
+[HumanOrbit](https://github.com/otiek/HumanOrbit), a Wan 2.1 LoRA, does a full 360° orbit around a person who
+holds still, and its VGGT + bundle adjustment step gives the cameras. That turned out to be the thing that
+matters. The main route:
+
+1. **Front image.** GPT Image 2.6 through [Vercel AI Gateway](https://vercel.com/docs/ai-gateway) or
+   [fal](https://fal.ai) (any image model either one serves), or your own full-body photo.
+2. **Orbits.** HumanOrbit at 720p on a Modal A100: one of the whole body, plus three of overlapping close-up crops
+   (top, middle and bottom 40% of the photo), so the video model spends its resolution on a third of the body at
+   a time. All four run in parallel, ~2.5 min each once the model is loaded.
+3. **Splats.** BiRefNet cut-outs, then a gsplat MCMC trainer with an LPIPS loss and per-frame colour correction
+   on a Modal L40S (~6 min each, in parallel). Every 8th frame is held out and scored.
+4. **Merge.** Frame 0 of every orbit is a known crop of the same photo, so each close-up splat can be aligned to
+   the full-body one (3D-3D pairs from depth, then refined against renders). They're cross-faded by height into
+   one splat. No retraining.
+
+You get `viewer/public/splats/<name>.ply` (merged) and `<name>-body.ply` (the full-body orbit alone).
+
+## Setup
+
+You need [uv](https://docs.astral.sh/uv/), a [Modal](https://modal.com) account, and pnpm for the viewer.
+
+```bash
+uv sync
+cp .env.example .env            # AI_GATEWAY_API_KEY or FAL_KEY (or neither, if you bring your own photo)
+uv run modal setup              # if Modal isn't logged in yet
+uv run modal run pipeline/modal_orbit.py::fetch_models    # once: Wan 2.1 I2V 14B + LoRAs to a Modal volume (~70 GB)
+cd viewer && pnpm install && cd ..
+```
+
+## Make a person
+
+```bash
+uv run pipeline/make.py theo "photo of a 34 year old man, short curly black hair, olive chore jacket, dark jeans" --images-only
+# look at out/theo/front.png, then
+uv run pipeline/make.py theo
+uv run pipeline/sync.py theo --watch        # the Modal job runs on its own; sync whenever
+
+cd viewer && pnpm dev                       # / to orbit splats, /runs.html for progress
+```
+
+Other options:
+
+```bash
+uv run pipeline/make.py alex --front my_photo.png            # your own photo: full body, feet in frame, plain backdrop
+uv run pipeline/make.py alex "..." --backend fal              # pick the image backend
+uv run pipeline/make.py alex "..." --model bfl/flux-2-pro     # any image model the backend serves
+uv run pipeline/make.py alex "..." --pose "he stands with his hands in his pockets"
+uv run pipeline/make.py alex --single                         # one orbit, no close-ups: faster, softer
+```
+
+The input matters. HumanOrbit was trained on rendered scans, so a calm, evenly lit, full-body shot on a plain
+backdrop works best. The default prompt suffix asks for exactly that.
+
+Cost: a few cents for the image, and roughly 4 A100-minutes + 5 L40S-minutes of Modal GPU per orbit (plus model
+loading), so a few dollars per person with the close-ups.
+
+## Cleaning up a result
+
+Drag the `.ply` into [SuperSplat](https://superspl.at/editor) to delete leftover floaters, then export a compressed
+`.spz` or `.sog` for the web. `pipeline/slim_ply.py` already drops unused colour coefficients (about 4x smaller).
+
+## Layout
+
+```
+pipeline/
+  make.py          front image, crops, starts the Modal job
+  sync.py          pulls progress and results
+  images.py        image backends: Vercel AI Gateway, fal
+  modal_orbit.py   HumanOrbit on Modal (orbit + cameras)
+  modal_splat.py   cut-outs, training, merge, the end-to-end `person` job
+  train_splat.py   the trainer (runs on Modal)
+  train_tiles.py   aligns and cross-fades the close-up splats (runs on Modal)
+  slim_ply.py      smaller PLYs for the viewer
+viewer/            three.js + Spark viewer and a live runs page
+experiments/       the routes that didn't make it, and NOTES.md, the lab notebook
+```
+
+## Known issues
+
+- Each close-up invents its own back and sides, so they don't always agree where they overlap (a doubled hem,
+  a stripe that only one tile thinks is there).
+- HumanOrbit's hard cut-out leaves a thin rim of grey backdrop in hair.
+- Posed limbs are better than any earlier route but can still ghost in the close-ups.
+- Lighting comes out flatter than the source photo.
+
+## Licences
+
+This repo's code is MIT. The models it downloads are not all permissive:
+
+- **HumanOrbit** has no licence file at the time of writing. Treat it as research-only until it does.
+- Its camera step uses **VGGT-1B**, whose weights are non-commercial. `facebook/VGGT-1B-Commercial` exists.
+- Wan 2.1 is Apache-2.0. BiRefNet is MIT. gsplat is Apache-2.0.
+
+So: fine for experiments, check before you ship anything with it.
