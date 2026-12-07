@@ -21,14 +21,19 @@ matters. The main route:
 
 1. **Front image.** GPT Image 2.6 through [Vercel AI Gateway](https://vercel.com/docs/ai-gateway) or
    [fal](https://fal.ai) (any image model either one serves), or your own full-body photo.
-2. **Orbits.** HumanOrbit at 720p on a Modal A100: one of the whole body, plus three of overlapping close-up crops
-   (top, middle and bottom 40% of the photo), so the video model spends its resolution on a third of the body at
-   a time. All four run in parallel, ~2.5 min each once the model is loaded.
+2. **Orbits.** HumanOrbit at 720p on a Modal A100, two in parallel: one of the whole body, and one of a close-up
+   crop of the top 40% of the photo, so the face gets the video model's full resolution. ~2.5 min each once the
+   model is loaded.
 3. **Splats.** BiRefNet cut-outs, then a gsplat MCMC trainer with an LPIPS loss and per-frame colour correction
    on a Modal L40S (~6 min each, in parallel). Every 8th frame is held out and scored.
-4. **Merge.** Frame 0 of every orbit is a known crop of the same photo, so each close-up splat can be aligned to
-   the full-body one (3D-3D pairs from depth, then refined against renders). They're cross-faded by height into
-   one splat. No retraining.
+4. **Merge.** Frame 0 of the close-up orbit is a known crop of the same photo, so its splat can be aligned to the
+   full-body one (3D-3D pairs from depth, then refined against renders). Below the collar the result is the
+   full-body splat; above it, the head close-up; they cross-fade over a short band at the neck. No retraining.
+
+Why not close-ups of the whole body? An earlier version split the photo into three overlapping crops (top,
+middle, bottom). Where a crop cuts through the arms, HumanOrbit has nothing to pin the arm pose to and lets the
+arms drift during the orbit, and the splat bakes every position in: ghost limbs. The full-body orbit holds them
+still. `--collar` moves the hand-over row if the automatic guess (15% of the way down the person) is off.
 
 You get `viewer/public/splats/<name>.ply` (merged) and `<name>-body.ply` (the full-body orbit alone).
 
@@ -62,14 +67,15 @@ uv run pipeline/make.py alex --front my_photo.png            # your own photo: f
 uv run pipeline/make.py alex "..." --backend fal              # pick the image backend
 uv run pipeline/make.py alex "..." --model bfl/flux-2-pro     # any image model the backend serves
 uv run pipeline/make.py alex "..." --pose "he stands with his hands in his pockets"
-uv run pipeline/make.py alex --single                         # one orbit, no close-ups: faster, softer
+uv run pipeline/make.py alex --single                         # one orbit, no head close-up: faster, softer face
+uv run pipeline/make.py alex --collar 300                     # where the head hands over to the body (photo row)
 ```
 
 The input matters. HumanOrbit was trained on rendered scans, so a calm, evenly lit, full-body shot on a plain
 backdrop works best. The default prompt suffix asks for exactly that.
 
 Cost: a few cents for the image, and roughly 4 A100-minutes + 5 L40S-minutes of Modal GPU per orbit (plus model
-loading), so a few dollars per person with the close-ups.
+loading), so a dollar or two per person.
 
 ## Turntable videos
 
@@ -97,18 +103,18 @@ pipeline/
   modal_orbit.py   HumanOrbit on Modal (orbit + cameras)
   modal_splat.py   cut-outs, training, merge, the end-to-end `person` job
   train_splat.py   the trainer (runs on Modal)
-  train_tiles.py   aligns and cross-fades the close-up splats (runs on Modal)
+  train_tiles.py   aligns the head close-up to the full body and cross-fades them (runs on Modal)
   slim_ply.py      smaller PLYs for the viewer
 viewer/            three.js + Spark viewer and a live runs page
-experiments/       the routes that didn't make it, and NOTES.md, the lab notebook
+experiments/       the routes that didn't make it (including refine/: re-render and sharpen), and NOTES.md
 ```
 
 ## Known issues
 
-- Each close-up invents its own back and sides, so they don't always agree where they overlap (a doubled hem,
-  a stripe that only one tile thinks is there).
-- HumanOrbit's hard cut-out leaves a thin rim of grey backdrop in hair.
-- Posed limbs are better than any earlier route but can still ghost in the close-ups.
+- The splat can only be as sharp as HumanOrbit's frames agree with each other. Clothing texture is softer than the
+  photo, and the backs of people are invented and a bit mottled.
+- Faint haze beside the head in close-ups, where the head close-up's own edge floaters survive the merge.
+- HumanOrbit's hard cut-out leaves a thin rim of grey backdrop in hair, and some teal fringing on arm edges.
 - Lighting comes out flatter than the source photo.
 
 ## Licences

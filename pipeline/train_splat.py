@@ -306,10 +306,16 @@ def main():
         g = orig[i].float() / 255
         ga = g[..., 3:4]
         gt = (g[..., :3] * ga + grey * (1 - ga)).permute(2, 0, 1)[None]
-        pad = (0, (8 - W % 8) % 8, 0, (8 - H % 8) % 8)  # RAFT needs sizes divisible by 8
-        rp, gp = F.pad(r, pad, mode="replicate"), F.pad(gt, pad, mode="replicate")
-        fl = get_raft()(rp * 2 - 1, gp * 2 - 1, num_flow_updates=16)[-1][..., :H, :W]
-        back = get_raft()(gp * 2 - 1, rp * 2 - 1, num_flow_updates=16)[-1][..., :H, :W]
+        # RAFT's correlation volume grows with the square of the pixel count: above ~1 MP, measure at half size
+        s = 2 if W * H > 1.2e6 else 1
+        h8, w8 = -(-H // s // 8) * 8, -(-W // s // 8) * 8  # RAFT needs sizes divisible by 8
+        rs, gs = (F.interpolate(x, (H // s, W // s), mode="area") if s > 1 else x for x in (r, gt))
+        pad = (0, w8 - W // s, 0, h8 - H // s)
+        rp, gp = F.pad(rs, pad, mode="replicate"), F.pad(gs, pad, mode="replicate")
+        fl = get_raft()(rp * 2 - 1, gp * 2 - 1, num_flow_updates=16)[-1][..., :H // s, :W // s]
+        back = get_raft()(gp * 2 - 1, rp * 2 - 1, num_flow_updates=16)[-1][..., :H // s, :W // s]
+        if s > 1:
+            fl, back = (F.interpolate(x, (H, W), mode="bilinear") * s for x in (fl, back))
         # trust flow only on the person and where forward and backward flow agree (textureless or
         # blurred regions give made-up flow); elsewhere it is filled in from trusted neighbours
         m = (torch.maximum(ra[..., 0], ga[..., 0])[None, None] > 0.5).float()

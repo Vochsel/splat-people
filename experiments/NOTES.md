@@ -138,3 +138,33 @@ finished (`remote.py start`), then `uv run pipeline/remote.py merge <name>`.
 - `remote.py sync` right after `merge`/`start` can pick up the PREVIOUS run's "done" status: wait a minute first.
 - 720p full sampler (`ho2-nora-hi-full`) scored slightly worse than fast mode (LPIPS 0.114 vs 0.087): not worth 6x the time.
 - `--robust` ghost removal made the arm worse (ignored regions fill with smears): off, noted in the code.
+
+
+## 2026-12-07: where the ghost limbs came from, and the neck merge
+
+**Ghost limbs.** The three-crop merge (`walt`, `nora-t`, ...) contains only the close-up splats, not the full-body
+one. The middle crop starts below the shoulders, so HumanOrbit sees arms with no shoulders to hang from; in
+walt-mid's raw orbit the hands swing out from the body around the back and come back at the end. A splat takes
+every position as real: doubled, smeared arms. The full-body orbit keeps the arms still. Held-out scores agree:
+the middle crop is the worst orbit on both men (walt-mid PSNR 18.4 / LPIPS 0.283 vs walt-body 23.6 / 0.142).
+
+**Neck merge (now the default).** Full-body splat below the collar, head close-up above, cross-faded over ~80
+photo rows (`span` in the merge spec). Single arms at every angle and the close-up's face detail. Two orbits per
+person instead of four. walt-n, theo-n, nora-n, maya-n.
+
+**Refine: re-render and sharpen (did not work; code in experiments/refine/).** Render the full-body splat from its
+own cameras plus zoomed head views, sharpen with SeedVR2 (self-hosted, 7B, 2x), retrain at 2x. What went wrong, in
+the order it was found:
+
+- Close virtual head cameras (0.7 m from the face) let the trainer fake the face with blobs near those cameras:
+  streaks off the chest and a doubled face from the side. Proof: with plain renders and no SeedVR2 at all, held-out
+  PSNR was 19-21 on data that agrees perfectly. Fix: head views from the orbit cameras' own positions with a longer
+  lens (every head ray is also a body ray) -> 31-34.
+- Thin needle Gaussians, never seen up close in training, show as lines in zoomed renders; SeedVR2 sharpens them
+  into hair-like scratches on skin and cloth. The 3B model and 1.5x do the same. Fix: dilate each Gaussian to its
+  body-frame footprint in the head renders (gsplat eps2d, antialiased mode).
+- SeedVR2 invents a different fabric weave in every body view -> a grid on the trousers. Fix: plain renders for
+  the body, sharpen only the head.
+- Even with all three fixed (walt-rG), the result is softer than the original and has murky translucent patches up
+  close: a splat refit to renders of another splat loses detail, and SeedVR2 cannot add a face the full-body orbit
+  never resolved. walt-rA (sharpened body views only) is clean of streaks but has the SeedVR2 weave.

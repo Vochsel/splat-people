@@ -279,7 +279,7 @@ def person(name: str, spec: dict | None, area: int = 921600, fast: bool = True, 
     """/_humanorbit_in/<run>.png for every run -> HumanOrbit orbits (in parallel) -> one splat per orbit (in
     parallel) -> with a spec, the close-ups merged into /<name>/<name>.ply. Without one, <name> is a single orbit.
     Needs both apps deployed (make.py does that). Progress goes to /<name>/status.json."""
-    runs = [spec["base"], *(t["name"] for t in spec["tiles"])] if spec else [name]
+    runs = list(dict.fromkeys([spec["base"], *(t["name"] for t in spec["tiles"])])) if spec else [name]
     try:
         if not skip_orbits:
             _status(name, "orbit", f"Modal A100: {len(runs)} HumanOrbit orbit(s) + cameras, in parallel")
@@ -290,7 +290,7 @@ def person(name: str, spec: dict | None, area: int = 921600, fast: bool = True, 
         _status(name, "train", f"Modal L40S: cut-outs + a splat for each of {len(runs)} orbit(s)")
         metrics = dict(zip(runs, splat_run.map(runs, kwargs={"sh_degree": sh_degree})))
         if spec:
-            _status(name, "merge", f"Modal L40S: aligning {len(spec['tiles'])} close-ups to the full body, cross-fading")
+            _status(name, "merge", "Modal: aligning the head close-up to the full body, cross-fading at the collar")
             metrics[name] = merge_tiles.remote(name, spec)
         vol.reload()
         (VOL / name / "metrics_all.json").write_text(json.dumps(metrics, indent=1))

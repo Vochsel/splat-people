@@ -7,14 +7,19 @@
     uv run pipeline/sync.py --watch                      # pull progress and results
 
   1. front image   images.py: Vercel AI Gateway or fal (or your own photo)                    out/<name>/front.png
-  2. orbits        Modal A100: HumanOrbit 720p 360 orbit + bundle-adjusted cameras. One of the whole body and
-                   three of overlapping close-ups (top, middle, bottom 40% of the photo), all in parallel
+  2. orbits        Modal A100: HumanOrbit 720p 360 orbit + bundle-adjusted cameras, two in parallel: the whole
+                   body, and a close-up of the top 40% of the photo (the head)
   3. splats        Modal L40S: cut-outs, then the trainer on each orbit (~6 min each, in parallel)
-  4. merge         the close-up splats are aligned to the full-body one and cross-faded by height
+  4. merge         the head splat is aligned to the full-body one; below the collar the merge is the full-body
+                   splat, above it the head close-up, cross-faded over a short band at the neck
                    -> viewer/public/splats/<name>.ply  (and <name>-body.ply: the single full-body orbit)
 
-The Modal job runs on its own: close the laptop and `sync` later. --single skips the close-ups (one orbit, one
-splat: faster, softer).
+Why only the head: a close-up crop that cuts through the arms lets HumanOrbit move them during the orbit, and the
+splat bakes every position in as ghost limbs. The full-body orbit holds the arms still. The head close-up is still
+worth it: the face gets 720p to itself.
+
+The Modal job runs on its own: close the laptop and `sync` later. --single skips the close-up (one orbit, one
+splat: faster, softer face).
 """
 import argparse
 import io
@@ -31,21 +36,33 @@ sys.path.insert(0, str(Path(__file__).parent))
 load_dotenv(ROOT / ".env")
 import images  # noqa: E402
 
-# Overlapping horizontal bands of the front image, as fractions of its height. Each becomes its own orbit, so
-# the video model spends its 720p on 40% of the body instead of all of it. The overlap is where they cross-fade.
-BANDS = {"up": (0.0, 0.4), "mid": (0.3, 0.7), "low": (0.6, 1.0)}
+HEAD = 0.4  # the head close-up is the top 40% of the photo (it reaches past the shoulders; only the part above
+            # the collar is used, the rest just gives the video model the context of a body)
+BLEND = 80  # rows of a 1920-row photo over which the head fades into the full body
 
 
-def tile_spec(name: str, front: Path, out: Path) -> dict:
-    """Crop the bands out of the front image; returns the merge spec for modal_splat.merge_tiles."""
+def collar_row(im: Image.Image) -> int:
+    """About where the collar is: 15% of the way down the person (plain backdrop assumed, as the prompt asks)."""
+    import numpy as np
+    a = np.asarray(im.convert("RGB"), np.int16)
+    bg = np.median(np.concatenate([a[:20, :20].reshape(-1, 3), a[:20, -20:].reshape(-1, 3)]), 0)
+    rows = np.where((np.abs(a - bg).sum(-1) > 40).mean(1) > 0.01)[0]
+    top, bottom = (rows[0], rows[-1]) if len(rows) else (0, a.shape[0])
+    return int(top + 0.15 * (bottom - top))
+
+
+def tile_spec(name: str, front: Path, out: Path, collar: int | None = None) -> dict:
+    """Crop the head close-up out of the front image; returns the merge spec for modal_splat.merge_tiles."""
     im = Image.open(front).convert("RGB")
     w, h = im.size
-    tiles = []
-    for band, (a, b) in BANDS.items():
-        box = [0, round(a * h), w, round(b * h)]
-        im.crop(box).save(out / f"tile_{band}.png")
-        tiles.append({"name": f"{name}-{band}", "box": box})
-    return {"base": f"{name}-body", "source": [w, h], "tiles": tiles}
+    box = [0, 0, w, round(HEAD * h)]
+    im.crop(box).save(out / "tile_head.png")
+    c = collar if collar is not None else collar_row(im)
+    half = round(BLEND * h / 1920 / 2)
+    base = f"{name}-body"
+    return {"base": base, "source": [w, h], "collar": c, "tiles": [
+        {"name": f"{name}-head", "box": box, "span": [0, c + half]},
+        {"name": base, "box": [0, 0, w, h], "span": [c - half, h]}]}
 
 
 def main():
@@ -57,7 +74,9 @@ def main():
     p.add_argument("--backend", choices=["gateway", "fal"], help="image backend (default: whichever key is set)")
     p.add_argument("--model", help="image model id for that backend (default: GPT Image 2.6 Flare)")
     p.add_argument("--images-only", action="store_true", help="stop after the front image")
-    p.add_argument("--single", action="store_true", help="one full-body orbit only, no close-ups")
+    p.add_argument("--single", action="store_true", help="one full-body orbit only, no head close-up")
+    p.add_argument("--collar", type=int, help="photo row where the head close-up hands over to the full body "
+                                              "(default: estimated, 15%% of the way down the person)")
     p.add_argument("--area", type=int, default=921600,
                    help="pixels per orbit frame. 921600 (720p) was the sweet spot: larger scored worse")
     p.add_argument("--sh-degree", type=int, default=0,
@@ -86,7 +105,7 @@ def main():
     import modal
     import modal_splat as ms
 
-    spec = None if a.single else tile_spec(a.name, front, out)
+    spec = None if a.single else tile_spec(a.name, front, out, a.collar)
     if spec:
         (out / "tiles.json").write_text(json.dumps(spec, indent=1))
     if not a.no_deploy:
@@ -101,8 +120,7 @@ def main():
         b.put_file(out / "status.json", f"/{a.name}/status.json")  # never sync a previous run's "done"
         if spec:
             b.put_file(front, f"/_humanorbit_in/{spec['base']}.png")
-            for band, t in zip(BANDS, spec["tiles"]):
-                b.put_file(out / f"tile_{band}.png", f"/_humanorbit_in/{t['name']}.png")
+            b.put_file(out / "tile_head.png", f"/_humanorbit_in/{spec['tiles'][0]['name']}.png")
         else:
             b.put_file(front, f"/_humanorbit_in/{a.name}.png")
     call = modal.Function.from_name("splat-people", "person").spawn(a.name, spec, a.area, True, a.sh_degree)

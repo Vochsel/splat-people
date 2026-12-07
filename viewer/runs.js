@@ -3,9 +3,7 @@ const STEPS = ["front", "orbit", "train", "merge", "done"];
 const SLOTS = [
   ["front.png", "Front image", "core"],
   ["orbit.mp4", "HumanOrbit · full-body 360° orbit"],
-  ["tile_up.png", "Close-up · top"],
-  ["tile_mid.png", "Close-up · middle"],
-  ["tile_low.png", "Close-up · bottom"],
+  ["tile_head.png", "Close-up · head"],
 ];
 const root = document.getElementById("runs");
 const seen = new Map(); // keep DOM (and playing videos) stable between polls

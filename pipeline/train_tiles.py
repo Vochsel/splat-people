@@ -224,7 +224,10 @@ def main():
     log = {"spec": spec, "fit": [], "eval": []}
 
     base = load_scene(spec["base"])
-    tiles = [dict(load_scene(t["name"]), box=t["box"]) for t in spec["tiles"]]
+    # box: the tile's crop of the photo (for the alignment). span: the rows of the photo it owns in the merge
+    # (default: its box), e.g. the base orbit itself below the collar and a head close-up above it
+    tiles = [dict(load_scene(t["name"]), box=t["box"], span=t.get("span", [t["box"][1], t["box"][3]]))
+             for t in spec["tiles"]]
     print(f"base {base['name']}: {len(base['names'])} frames {base['W']}x{base['H']}")
     with torch.no_grad():
         bd, ba, _ = render(base["splat"], base["c2w"][base["i0"]], base["K"][base["i0"]], base["W"], base["H"], depth=True)
@@ -310,7 +313,7 @@ def main():
                                mismatch_after=after, moved=moved, scale=ss.item()))
 
         # cross-fade weights: 0 at a cut edge, 1 once clear of the overlap with the neighbouring tile
-        box, (sw, sh_) = t["box"], spec["source"]
+        span, (sw, sh_) = t["span"], spec["source"]
         k_src = math.sqrt(abs(Mt[0, 0].item() * Mt[1, 1].item())) * t["meta"]["pre_h"] / H  # photo px per frame px
         rows = torch.arange(H, device=dev).float()
         wgt = torch.ones(H, device=dev)
@@ -319,13 +322,18 @@ def main():
         for other in tiles:
             if other is t:
                 continue
-            ob = other["box"]
-            if ob[1] < box[1] < ob[3]:  # a neighbour covers our top edge
-                ramp = (ob[3] - box[1]) / k_src
-                wgt = wgt * ((rows - top) / ramp).clamp(0, 1)
-            if ob[1] < box[3] < ob[3]:  # a neighbour covers our bottom edge
-                ramp = (box[3] - ob[1]) / k_src
-                wgt = wgt * ((H - 1 - rows) / ramp).clamp(0, 1)
+            ob = other["span"]
+            # frame row of a photo row in this tile (its frame 0 is a scaled crop starting at box[1])
+            def row_of(y):  # photo row -> frame-0 row: undo the crop offset, pre_to_src, and the preprocessing scale
+                return ((y - t["box"][1]) - Mt[1, 2].item()) / Mt[1, 1].item() * H / t["meta"]["pre_h"]
+            if ob[0] < span[0] < ob[1]:  # a neighbour covers our top edge
+                a0_, a1_ = row_of(span[0]), row_of(ob[1])
+                wgt = wgt * ((rows - a0_) / (a1_ - a0_)).clamp(0, 1) if span[0] > t["box"][1] else \
+                    wgt * ((rows - top) / ((ob[1] - span[0]) / k_src)).clamp(0, 1)
+            if ob[0] < span[1] < ob[1]:  # a neighbour covers our bottom edge
+                a0_, a1_ = row_of(ob[0]), row_of(span[1])
+                wgt = wgt * ((a1_ - rows) / (a1_ - a0_)).clamp(0, 1) if span[1] < t["box"][3] else \
+                    wgt * ((H - 1 - rows) / ((span[1] - ob[0]) / k_src)).clamp(0, 1)
         t["wgt"] = wgt[:, None, None]  # [H,1,1]
         print(f"{t['name']}: full weight on {100 * (wgt > 0.99).float().mean().item():.0f}% of the rows")
     (result / "metrics.json").write_text(json.dumps(log, indent=1))
