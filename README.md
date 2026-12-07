@@ -71,6 +71,17 @@ backdrop works best. The default prompt suffix asks for exactly that.
 Cost: a few cents for the image, and roughly 4 A100-minutes + 5 L40S-minutes of Modal GPU per orbit (plus model
 loading), so a few dollars per person with the close-ups.
 
+## Turntable videos
+
+With the viewer running (`cd viewer && pnpm dev`), open
+`http://localhost:5173/turntable.html?name=<name>&seconds=8&push=1`. It renders one full turn frame by frame (so every
+frame is clean, however heavy the splat) and saves transparent PNGs to `out/_turntable/<name>/`. `push=1` dollies in
+to the face over the second half. Keep the tab in front: browsers throttle background tabs. Then:
+
+```bash
+ffmpeg -framerate 30 -i out/_turntable/<name>/%04d.png -c:v libx264 -crf 16 -pix_fmt yuv420p <name>.mp4
+```
+
 ## Cleaning up a result
 
 Drag the `.ply` into [SuperSplat](https://superspl.at/editor) to delete leftover floaters, then export a compressed

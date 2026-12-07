@@ -30,6 +30,19 @@ function runsApi() {
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify(runs));
       });
+      // turntable.html posts its frames here -> ../out/_turntable/<name>/NNNN.png
+      server.middlewares.use("/api/frame", (req, res) => {
+        const u = new URL(req.url, "http://x");
+        const name = u.searchParams.get("name").replace(/[^\w-]/g, "");
+        const dir = path.join(OUT, "_turntable", name);
+        fs.mkdirSync(dir, { recursive: true });
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          fs.writeFileSync(path.join(dir, `${String(+u.searchParams.get("i")).padStart(4, "0")}.png`), Buffer.concat(chunks));
+          res.end("ok");
+        });
+      });
       server.middlewares.use("/out", (req, res, next) => {
         const file = path.join(OUT, decodeURIComponent(req.url.split("?")[0]));
         if (!file.startsWith(OUT) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) return next();
@@ -51,5 +64,5 @@ function runsApi() {
 
 export default defineConfig({
   plugins: [runsApi()],
-  build: { rollupOptions: { input: { main: "index.html", runs: "runs.html" } } },
+  build: { rollupOptions: { input: { main: "index.html", runs: "runs.html", turntable: "turntable.html" } } },
 });
