@@ -113,7 +113,8 @@ experiments/       the routes that didn't make it (including refine/: re-render 
 
 - The splat can only be as sharp as HumanOrbit's frames agree with each other. Clothing texture is softer than the
   photo, and the backs of people are invented and a bit mottled.
-- Faint haze beside the head in close-ups, where the head close-up's own edge floaters survive the merge.
+- Ghosting around the head is reduced, not gone: the head close-up and the full-body orbit are separate
+  generations and don't fully agree on the head's shape, so some angles show a halo or a doubled edge.
 - HumanOrbit's hard cut-out leaves a thin rim of grey backdrop in hair, and some teal fringing on arm edges.
 - Lighting comes out flatter than the source photo.
 
