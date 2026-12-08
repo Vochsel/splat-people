@@ -4,6 +4,7 @@
     uv run pipeline/make.py alex "..." --images-only     # just the front image: check it before spending GPU
     uv run pipeline/make.py alex                         # then start from out/alex/front.png
     uv run pipeline/make.py alex --front my_photo.png    # or bring your own full-body photo
+    uv run pipeline/make.py alex "..." --ref headshot.jpg --images-only   # or any photo of them: drawn full body
     uv run pipeline/sync.py --watch                      # pull progress and results
 
   1. front image   images.py: Vercel AI Gateway or fal (or your own photo)                    out/<name>/front.png
@@ -71,6 +72,8 @@ def main():
     p.add_argument("prompt", nargs="?", help="who to generate; the studio/A-pose style is added for you")
     p.add_argument("--pose", help="replace the default A-pose, e.g. 'he stands with his hands in his pockets'")
     p.add_argument("--front", type=Path, help="your own full-body photo instead of generating one")
+    p.add_argument("--ref", type=Path, help="any photo of the person (a headshot is fine): an edit model draws them "
+                                            "full body, in the prompt's clothes")
     p.add_argument("--backend", choices=["gateway", "fal"], help="image backend (default: whichever key is set)")
     p.add_argument("--model", help="image model id for that backend (default: GPT Image 2.6 Flare)")
     p.add_argument("--images-only", action="store_true", help="stop after the front image")
@@ -91,10 +94,11 @@ def main():
     if a.front:
         Image.open(a.front).convert("RGB").save(front)
     elif not front.exists():
-        if not a.prompt:
-            p.error(f"give a prompt or --front (no {front} yet)")
+        if not a.prompt and not a.ref:
+            p.error(f"give a prompt, --ref or --front (no {front} yet)")
         tmp = out / "front.download"
-        used = images.generate(images.prompt_for(a.prompt, a.pose), tmp, a.backend, a.model)
+        used = images.generate(images.prompt_for(a.prompt or "Full-body photo of this person", a.pose), tmp,
+                               a.backend, a.model, a.ref)
         Image.open(io.BytesIO(tmp.read_bytes())).convert("RGB").save(front)
         tmp.unlink()
         (out / "prompt.json").write_text(json.dumps({"prompt": a.prompt, "pose": a.pose, "model": used}, indent=1))

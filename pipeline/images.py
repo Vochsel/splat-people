@@ -5,6 +5,9 @@
     fal       fal.ai (FAL_KEY). Any fal text-to-image endpoint that takes `prompt` and returns `images[0].url`.
 
 The default is whichever key is set, gateway first. Or skip this entirely and bring your own photo (--front).
+
+With a reference photo (any photo of the person, a headshot is fine) an edit model draws them full body instead:
+fal's GPT Image edit, or on the gateway a Gemini image model, which takes images in chat.
 """
 
 import base64
@@ -15,6 +18,9 @@ import httpx
 
 GATEWAY = "https://ai-gateway.vercel.sh/v1"
 DEFAULT_MODEL = {"gateway": "openai/gpt-image-2.6-flare", "fal": "openai/gpt-image-2.6/flare/text-to-image"}
+REF_MODEL = {"gateway": "google/gemini-3-pro-image", "fal": "openai/gpt-image-2.6/flare/edit"}
+REF_PROMPT = ("The same person as in the reference photo, exactly: same face, eyes, nose, smile lines, hair, beard, "
+              "skin tone and build. Keep their identity; only the framing, pose, clothes and setting change")
 SIZE = (1088, 1920)  # portrait, full body. HumanOrbit rescales to 720p frames anyway
 
 # What makes a good input for HumanOrbit: whole body in frame, feet visible, a neutral pose it can hold through
@@ -40,12 +46,20 @@ def default_backend() -> str:
     raise SystemExit("No image backend: set AI_GATEWAY_API_KEY or FAL_KEY in .env, or pass --front your_photo.png")
 
 
-def generate(prompt: str, dest: Path, backend: str | None = None, model: str | None = None) -> str:
-    """Generate one image into dest (PNG). Returns a short description of what was used."""
+def generate(prompt: str, dest: Path, backend: str | None = None, model: str | None = None,
+             ref: Path | None = None) -> str:
+    """Generate one image into dest (PNG). With `ref`, an edit model draws the person in that photo.
+    Returns a short description of what was used."""
+    if ref and not backend:  # fal's GPT Image edit holds a likeness best; prefer it when both keys are set
+        backend = "fal" if os.environ.get("FAL_KEY") else None
     backend = backend or default_backend()
-    model = model or DEFAULT_MODEL[backend]
-    print(f"[{backend}] {model}")
-    data = (_gateway if backend == "gateway" else _fal)(prompt, model)
+    model = model or (REF_MODEL if ref else DEFAULT_MODEL)[backend]
+    print(f"[{backend}] {model}" + (f"  (reference: {ref})" if ref else ""))
+    if ref:
+        prompt = f"{REF_PROMPT}. {prompt}"
+        data = _gateway_ref(prompt, model, ref) if backend == "gateway" else _fal(prompt, model, ref)
+    else:
+        data = (_gateway if backend == "gateway" else _fal)(prompt, model)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(data)
     print(f"  -> {dest}")
@@ -75,10 +89,25 @@ def _gateway(prompt: str, model: str) -> bytes:
         return base64.b64decode(url.split(",", 1)[1]) if url.startswith("data:") else _download(url)
 
 
-def _fal(prompt: str, model: str) -> bytes:
+def _gateway_ref(prompt: str, model: str, ref: Path) -> bytes:
+    headers = {"Authorization": f"Bearer {os.environ['AI_GATEWAY_API_KEY']}"}
+    mime = "image/png" if ref.suffix.lower() == ".png" else "image/jpeg"
+    image = f"data:{mime};base64,{base64.b64encode(ref.read_bytes()).decode()}"
+    with httpx.Client(base_url=GATEWAY, headers=headers, timeout=600) as c:
+        r = c.post("/chat/completions", json={"model": model, "modalities": ["text", "image"], "messages": [{
+            "role": "user", "content": [{"type": "image_url", "image_url": {"url": image}},
+                                        {"type": "text", "text": f"Generate a 9:16 portrait image. {prompt}"}]}]})
+        r.raise_for_status()
+        url = r.json()["choices"][0]["message"]["images"][0]["image_url"]["url"]
+        return base64.b64decode(url.split(",", 1)[1]) if url.startswith("data:") else _download(url)
+
+
+def _fal(prompt: str, model: str, ref: Path | None = None) -> bytes:
     import fal_client
 
     args = {"prompt": prompt}
+    if ref:
+        args["image_urls"] = [fal_client.upload_file(str(ref))]
     if "gpt-image" in model:
         args |= {"image_size": {"width": SIZE[0], "height": SIZE[1]}, "quality": "high", "output_format": "png"}
     r = fal_client.subscribe(model, arguments=args)
