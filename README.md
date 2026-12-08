@@ -7,7 +7,7 @@ prompt ──image model──▶ front.png ──HumanOrbit──▶ 360° orbi
 ```
 
 The write-up, with interactive results and everything that didn't work:
-[Splatting humans](https://vochsel.com/blog/2026-11-11).
+[Splatting humans](https://vochsel.com/blog/splatting-humans).
 
 ## How it works
 

@@ -2,7 +2,7 @@
 
 Everything that was tried on the way to the main route, kept as it was when it was retired. `NOTES.md` is the
 lab notebook: what each run did and how it scored. The blog post
-[Splatting humans](https://vochsel.com/blog/2026-11-11) tells the story.
+[Splatting humans](https://vochsel.com/blog/splatting-humans) tells the story.
 
 These scripts are self-contained in `experiments/pipeline/` (they import each other, not the main
 `pipeline/`). Run them from the repo root so `out/` and `viewer/public/splats/` resolve the same way, and install
