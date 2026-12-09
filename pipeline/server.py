@@ -73,7 +73,11 @@ def unique_name(raw: str) -> str:
 def run_info(d: Path) -> dict:
     files = {f.name: f.stat().st_mtime for f in d.iterdir() if f.is_file() and not f.name.startswith(".")}
     tl = json.loads((d / "timeline.json").read_text()) if (d / "timeline.json").exists() else {}
-    return {"name": d.name, "status": status(d.name), "files": files, "timeline": tl,
+    try:
+        req = json.loads((d / "request.json").read_text())
+    except Exception:
+        req = {}
+    return {"name": d.name, "status": status(d.name), "files": files, "timeline": tl, "framing": req.get("framing"),
             "splat": (SPLATS / f"{d.name}.ply").exists() and (SPLATS / f"{d.name}.json").exists(),
             "updated": max(files.values(), default=0)}
 
@@ -88,6 +92,7 @@ def make_front_job(name: str, source: str, prompt: str, image: Path | None, fram
         else:
             what = ("Generating the front image" if source == "prompt" else
                     "Redrawing your photo as a studio portrait" if framing == "head" else
+                    "Redrawing your photo as a studio product shot" if framing == "object" else
                     "Drawing them full body from your photo")
             set_status(name, "front", f"{what} (about a minute)")
             make.make_front(name, prompt=prompt or None, ref=image if source == "ref" else None, framing=framing)
@@ -97,7 +102,7 @@ def make_front_job(name: str, source: str, prompt: str, image: Path | None, fram
         set_status(name, "front", f"Front image failed: {str(e)[-300:]}", state="error")
 
 
-def start_job(name: str, single: bool, skip_deploy: bool):
+def start_job(name: str, single: bool, skip_deploy: bool, orbit_model: str = "humanorbit", subject: str = "person"):
     global deployed
     try:
         if not skip_deploy:
@@ -107,7 +112,7 @@ def start_job(name: str, single: bool, skip_deploy: bool):
                     make.deploy()
                     deployed = True
         set_status(name, "orbit", "Uploading to Modal")
-        make.start(name, single=single)
+        make.start(name, single=single, orbit_model=orbit_model, subject=subject)
         note_step(name)
     except Exception as e:
         traceback.print_exc()
@@ -203,7 +208,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, {"error": "bad json"})
         if p == "/api/runs":
             source = body.get("source")  # ref | full | prompt
-            framing = "head" if body.get("framing") == "head" else "body"
+            framing = body.get("framing") if body.get("framing") in ("head", "object") else "body"
+            subject = (body.get("subject") or "").strip()[:60] or ("object" if framing == "object" else "person")
             prompt = (body.get("prompt") or "").strip()
             if source not in ("ref", "full", "prompt"):
                 return self.send(400, {"error": "source must be ref, full or prompt"})
@@ -219,7 +225,7 @@ class Handler(BaseHTTPRequestHandler):
                 head, data = body["image"].split(",", 1)
                 image = out / ("upload.png" if "png" in head else "upload.jpg")
                 image.write_bytes(base64.b64decode(data))
-            (out / "request.json").write_text(json.dumps({"source": source, "prompt": prompt, "framing": framing,
+            (out / "request.json").write_text(json.dumps({"source": source, "prompt": prompt, "framing": framing, "subject": subject,
                                                           "image": image.name if image else None}))
             set_status(name, "front", "Queued")
             threading.Thread(target=make_front_job, args=(name, source, prompt, image, framing), daemon=True).start()
@@ -249,11 +255,14 @@ class Handler(BaseHTTPRequestHandler):
                 if tl.exists():
                     t = json.loads(tl.read_text())
                     tl.write_text(json.dumps({k: v for k, v in t.items() if k in ("front", "review")}))
-            try:  # a headshot is a single orbit: there is no full body to merge it into
-                head = json.loads((OUT / name / "request.json").read_text()).get("framing") == "head"
+            try:  # a headshot or an object is a single orbit: there is no full body to merge it into
+                req = json.loads((OUT / name / "request.json").read_text())
             except Exception:
-                head = False
-            threading.Thread(target=start_job, args=(name, head or bool(body.get("single")), self.skip_deploy),
+                req = {}
+            one = req.get("framing") in ("head", "object") or bool(body.get("single"))
+            model = body.get("orbit_model") if body.get("orbit_model") in ("humanorbit", "wan22-orbit", "wan22-rotate") \
+                else "humanorbit"
+            threading.Thread(target=start_job, args=(name, one, self.skip_deploy, model, req.get("subject", "person")),
                              daemon=True).start()
             return self.send(200, {"name": name})
         self.send(404, {"error": "not found"})

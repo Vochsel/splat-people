@@ -56,6 +56,12 @@
     #viewer.open { display: block; }
     #viewer .top { position: fixed; top: 14px; left: 16px; right: 16px; display: flex; justify-content: space-between; align-items: center; z-index: 11; }
     #viewer canvas { display: block; }
+    #viewer .rec { position: fixed; bottom: 16px; left: 16px; right: 16px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; z-index: 11; }
+    #viewer select, #viewer input[type=number] { background: #0b0b0d; color: var(--fg); border: 1px solid var(--line); border-radius: 8px; padding: 7px; font: inherit; }
+    #viewer input[type=number] { width: 64px; }
+    #viewer .rec .check { margin: 0; }
+    #recBtn.on { background: #ff4d4d; border-color: #ff4d4d; color: #fff; }
+    #guide { position: fixed; pointer-events: none; border: 1px dashed rgba(255,255,255,.35); box-shadow: 0 0 0 9999px rgba(0,0,0,.45); z-index: 10; display: none; }
     .empty { color: var(--dim); text-align: center; padding: 20px; }
   </style>
   <script type="importmap">
@@ -88,7 +94,8 @@
       </div>
       <div>
         <div class="field"><label for="name">Name</label><input type="text" id="name" placeholder="ben" /></div>
-        <div class="field"><label>Framing</label><div class="tabs" id="framing" style="margin:0"><button data-f="body" class="on">Full body</button><button data-f="head">Head &amp; shoulders</button></div></div>
+        <div class="field"><label>Framing</label><div class="tabs" id="framing" style="margin:0"><button data-f="body" class="on">Full body</button><button data-f="head">Head &amp; shoulders</button><button data-f="object">Object</button></div></div>
+        <div class="field" id="subjectRow" hidden><label for="subject">What is it?</label><input type="text" id="subject" placeholder="sneaker" /></div>
         <div class="field">
           <label for="prompt" id="promptLabel">What they're wearing (optional)</label>
           <textarea id="prompt" placeholder="navy overshirt, white tee, dark jeans, white sneakers"></textarea>
@@ -104,7 +111,23 @@
   <div id="runs"></div>
 </main>
 
-<div id="viewer"><div class="top"><span id="vstatus"></span><button id="vclose">Close</button></div></div>
+<div id="viewer"><div class="top"><span id="vstatus"></span><button id="vclose">Close</button></div>
+  <div id="guide"></div>
+  <div class="rec">
+    <select id="recSize" title="Video size">
+      <option value="1080x1080">1:1 · 1080²</option><option value="1920x1080">16:9 · 1080p</option>
+      <option value="1080x1350">4:5 · 1080×1350</option><option value="1080x1920">9:16 · 1080×1920</option>
+    </select>
+    <select id="recBg" title="Background"><option value="000000">Black</option><option value="0d0d0f">Dark</option><option value="ffffff">White</option></select>
+    <label class="check"><input type="checkbox" id="recGuide" checked> frame guide</label>
+    <button id="recBtn">● Record</button>
+    <span style="width:12px"></span>
+    <input type="number" id="ttSec" value="8" min="2" max="60" title="seconds"> s
+    <label class="check"><input type="checkbox" id="ttPush"> push in to the face</label>
+    <button id="ttBtn">Turntable MP4</button>
+    <span class="hint" id="recInfo"></span>
+  </div>
+</div>
 
 <script type="module">
 const $ = (id) => document.getElementById(id);
@@ -137,7 +160,15 @@ function update() {
   const ok = src === "prompt" ? $("prompt").value.trim() : image;
   $("create").disabled = !ok;
   $("prompt").disabled = src === "upload" && $("full").checked;
-  const head = framing === "head";
+  const head = framing === "head", obj = framing === "object";
+  $("subjectRow").hidden = !obj;
+  if (obj) {
+    $("promptLabel").textContent = src === "prompt" ? "What to generate" : "Anything to change (optional)";
+    $("promptHint").textContent = "Made as a studio product shot on a plain backdrop, then a Wan 2.2 orbit (HumanOrbit only knows people).";
+    $("fullLabel").textContent = "This is already a studio shot on a plain backdrop: use it as is";
+    return;
+  }
+  $("promptLabel").textContent = src === "prompt" ? "Who to generate" : "What they're wearing (optional)";
   $("promptHint").textContent = src === "prompt" ? (head ? "Made as a head-and-shoulders studio portrait: one orbit of the face." : "Made as a full-body studio photo in an A-pose: what the orbit model wants.")
     : head ? "An image model redraws your photo as a studio portrait on a plain backdrop. One orbit of the face: faster and cheaper than full body."
     : "An image model draws them full body, standing in an A-pose on a plain backdrop. That's what the orbit model wants.";
@@ -174,8 +205,8 @@ $("create").onclick = async () => {
   const outfit = $("prompt").value.trim();
   const source = src === "prompt" ? "prompt" : src === "upload" && $("full").checked ? "full" : "ref";
   const kind = framing === "head" ? "Portrait photo" : "Full-body photo";
-  const prompt = source === "prompt" ? outfit : outfit ? `${kind} of this person, wearing ${outfit}` : "";
-  const r = await fetch("/api/runs", { method: "POST", body: JSON.stringify({ name: $("name").value || "person", source, prompt, image, framing }) });
+  const prompt = source === "prompt" ? outfit : !outfit ? "" : framing === "object" ? `Photo of this object, ${outfit}` : `${kind} of this person, wearing ${outfit}`;
+  const r = await fetch("/api/runs", { method: "POST", body: JSON.stringify({ name: $("name").value || "person", source, prompt, image, framing, subject: $("subject").value }) });
   const j = await r.json();
   if (!r.ok) { $("err").textContent = j.error; $("create").disabled = false; return; }
   setSource(src); $("name").value = ""; poll();
@@ -250,12 +281,17 @@ function render(run, pos, root) {
       const go = Object.assign(document.createElement("button"), { className: "go", textContent: state === "error" ? "Try again on Modal" : "Looks good: make the splat" });
       const single = Object.assign(document.createElement("label"), { className: "check", style: "margin:0" });
       single.innerHTML = `<input type="checkbox"> one orbit only (faster, softer face)`;
+      const model = document.createElement("select");
+      model.innerHTML = `<option value="humanorbit">HumanOrbit (Wan 2.1, people)</option><option value="wan22-orbit">Wan 2.2 · camera orbit</option><option value="wan22-rotate">Wan 2.2 · turntable</option>`;
+      model.style.cssText = "background:#0b0b0d;color:inherit;border:1px solid #2a2a31;border-radius:8px;padding:7px";
+      if (run.framing === "object") { model.value = "wan22-orbit"; model.querySelector("option").disabled = true; }
+      if (run.framing && run.framing !== "body") single.hidden = true;
       go.onclick = async () => {
         go.disabled = true;
-        await fetch(`/api/runs/${run.name}/start`, { method: "POST", body: JSON.stringify({ single: single.querySelector("input").checked }) });
+        await fetch(`/api/runs/${run.name}/start`, { method: "POST", body: JSON.stringify({ single: single.querySelector("input").checked, orbit_model: model.value }) });
         poll();
       };
-      actions.append(go, single);
+      actions.append(go, model, single);
       if (state === "review") actions.append(Object.assign(document.createElement("span"), { className: "hint", textContent: "Modal: about a dollar or two of GPU" }));
     }
     if (state === "error" && st.step === "front" && f["request.json"] || state === "review") {
@@ -293,19 +329,22 @@ async function view(name) {
     const THREE = await import("three");
     const { OrbitControls } = await import("three/addons/controls/OrbitControls.js");
     const { SparkRenderer, SplatMesh } = await import("@sparkjsdev/spark");
-    const renderer = new THREE.WebGLRenderer({ antialias: false });
+    const renderer = new THREE.WebGLRenderer({ antialias: false, preserveDrawingBuffer: true }); // so frames can be read back
     renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
     renderer.setSize(innerWidth, innerHeight);
     $("viewer").appendChild(renderer.domElement);
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x0d0d0f);
+    scene.background = new THREE.Color(0x000000);
     scene.add(new SparkRenderer({ renderer }));
     const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.01, 100);
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true; controls.autoRotate = true; controls.autoRotateSpeed = 1.5;
     addEventListener("resize", () => { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); });
-    renderer.setAnimationLoop(() => { if ($("viewer").classList.contains("open")) { controls.update(); renderer.render(scene, camera); } });
-    three = { THREE, SplatMesh, scene, camera, controls, current: null };
+    three = { THREE, SplatMesh, scene, camera, controls, renderer, current: null, busy: false, onFrame: null };
+    renderer.setAnimationLoop(() => {
+      if (!$("viewer").classList.contains("open") || three.busy) return;
+      controls.update(); renderer.render(scene, camera); three.onFrame?.();
+    });
   }
   const { THREE, SplatMesh, scene, camera, controls } = three;
   const meta = await (await fetch(`/splats/${name}.json`)).json();
@@ -321,10 +360,113 @@ async function view(name) {
   if (three.current) { scene.remove(three.current.holder); three.current.mesh.dispose(); }
   three.current = { holder, mesh };
   scene.add(holder);
+  three.name = name;
   controls.target.set(0, 0, 0); camera.position.set(0, 0.1, 4.2); controls.update();
   $("vstatus").textContent = `${name} · ${meta.splats.toLocaleString()} splats · drag to orbit`;
+  showGuide();
 }
-$("vclose").onclick = () => $("viewer").classList.remove("open");
+$("vclose").onclick = () => { if (rec) stopRecording(); $("viewer").classList.remove("open"); };
+
+// --- recording (mediabunny: WebCodecs H.264 into an MP4, all in the browser) -----------------------------------
+const mb = () => import("/vendor/mediabunny/dist/bundles/mediabunny.mjs");
+const size = () => $("recSize").value.split("x").map(Number);
+let rec = null;
+
+function download(buf, file) {
+  const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(new Blob([buf], { type: "video/mp4" })), download: file });
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+async function encoder(canvas) {
+  const { Output, Mp4OutputFormat, BufferTarget, CanvasSource, QUALITY_VERY_HIGH } = await mb();
+  const output = new Output({ format: new Mp4OutputFormat({ fastStart: "in-memory" }), target: new BufferTarget() });
+  const source = new CanvasSource(canvas, { codec: "avc", bitrate: QUALITY_VERY_HIGH });
+  output.addVideoTrack(source, { frameRate: 30 });
+  await output.start();
+  return { output, source };
+}
+
+// the part of the screen the video will show (centred, the video's aspect, as large as fits)
+function cropRect() {
+  const [W, H] = size(), c = three.renderer.domElement, cw = c.clientWidth, ch = c.clientHeight;
+  const k = Math.min(cw / W, ch / H);
+  return { x: (cw - W * k) / 2, y: (ch - H * k) / 2, w: W * k, h: H * k };
+}
+function showGuide() {
+  const g = $("guide"), on = $("viewer").classList.contains("open") && $("recGuide").checked && three;
+  g.style.display = on ? "block" : "none";
+  if (!on) return;
+  const r = cropRect();
+  Object.assign(g.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
+}
+["recSize", "recGuide"].forEach((id) => ($(id).onchange = showGuide));
+addEventListener("resize", showGuide);
+$("recBg").onchange = () => three && three.scene.background.set(`#${$("recBg").value}`);
+
+// Live: whatever you do with the mouse, at screen speed, cropped to the frame guide
+async function startRecording() {
+  const [W, H] = size();
+  const copy = Object.assign(document.createElement("canvas"), { width: W, height: H });
+  const ctx = copy.getContext("2d");
+  const { output, source } = await encoder(copy);
+  const t0 = performance.now();
+  let last = -1, queue = Promise.resolve(), pending = 0;
+  rec = { output, done: () => queue };
+  three.controls.autoRotate = false;
+  three.onFrame = () => {
+    const t = (performance.now() - t0) / 1000;
+    if (t - last < 1 / 31 || pending > 4) return; // ~30 fps; drop frames if the encoder falls behind
+    last = t;
+    const c = three.renderer.domElement, r = cropRect(), sx = c.width / c.clientWidth;
+    ctx.drawImage(c, r.x * sx, r.y * sx, r.w * sx, r.h * sx, 0, 0, W, H);
+    pending++;
+    queue = queue.then(() => source.add(t, 1 / 30)).finally(() => pending--);
+    $("recInfo").textContent = `recording ${t.toFixed(1)}s`;
+  };
+  $("recBtn").classList.add("on"); $("recBtn").textContent = "■ Stop & download";
+}
+async function stopRecording() {
+  const r = rec; rec = null; three.onFrame = null;
+  $("recBtn").classList.remove("on"); $("recBtn").textContent = "● Record";
+  $("recInfo").textContent = "encoding…";
+  await r.done(); await r.output.finalize();
+  download(r.output.target.buffer, `${three.name}-${Date.now() % 1e6}.mp4`);
+  $("recInfo").textContent = "saved";
+}
+$("recBtn").onclick = () => (rec ? stopRecording() : startRecording());
+
+// Turntable: one smooth full turn from where the camera is now, rendered frame by frame at full size
+$("ttBtn").onclick = async () => {
+  if (rec || three.busy) return;
+  const { THREE, renderer, scene, camera, controls } = three;
+  const [W, H] = size(), fps = 30, n = Math.round(+$("ttSec").value * fps), push = $("ttPush").checked;
+  const { output, source } = await encoder(renderer.domElement);
+  three.busy = true;
+  const keep = { pr: renderer.getPixelRatio(), aspect: camera.aspect, pos: camera.position.clone() };
+  renderer.setPixelRatio(1); renderer.setSize(W, H, false); camera.aspect = W / H; camera.updateProjectionMatrix();
+  const target = controls.target.clone(), off = camera.position.clone().sub(target);
+  const r0 = Math.hypot(off.x, off.z), y0 = off.y, a0 = Math.atan2(off.x, off.z);
+  const ease = (t) => t * t * (3 - 2 * t), tick = () => new Promise((r) => requestAnimationFrame(r));
+  try {
+    for (let i = 0; i < n; i++) {
+      const t = i / n, k = push ? ease(Math.min(1, Math.max(0, (t - 0.45) / 0.45))) : 0;
+      const r = r0 + (1.15 - r0) * k, ty = target.y + (0.72 - target.y) * k, a = a0 + t * 2 * Math.PI;
+      camera.position.set(target.x + Math.sin(a) * r, ty + y0 * (1 - k) + 0.05 * k, target.z + Math.cos(a) * r);
+      camera.lookAt(target.x, ty, target.z);
+      // Spark sorts in a worker a few frames behind the camera: render until the order has caught up
+      for (let s = 0; s < 5; s++) { renderer.render(scene, camera); await tick(); }
+      renderer.render(scene, camera);
+      await source.add(i / fps, 1 / fps);
+      $("recInfo").textContent = `turntable ${Math.round(100 * (i + 1) / n)}%`;
+    }
+    await output.finalize();
+    download(output.target.buffer, `${three.name}-turntable.mp4`);
+    $("recInfo").textContent = "saved";
+  } finally {
+    renderer.setPixelRatio(keep.pr); renderer.setSize(innerWidth, innerHeight); camera.aspect = keep.aspect;
+    camera.updateProjectionMatrix(); camera.position.copy(keep.pos); controls.update(); three.busy = false;
+  }
+};
 </script>
 </body>
 </html>

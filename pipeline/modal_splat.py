@@ -275,16 +275,24 @@ def splat_run(run: str, sh_degree: int = 0) -> dict:
 
 @app.function(image=prep_image, volumes={"/vol": vol}, timeout=8 * 3600)
 def person(name: str, spec: dict | None, area: int = 921600, fast: bool = True, sh_degree: int = 0,
-           skip_orbits: bool = False):
+           skip_orbits: bool = False, orbit_model: str = "humanorbit", subject: str = "person"):
     """/_humanorbit_in/<run>.png for every run -> HumanOrbit orbits (in parallel) -> one splat per orbit (in
     parallel) -> with a spec, the close-ups merged into /<name>/<name>.ply. Without one, <name> is a single orbit.
+    orbit_model: "humanorbit" (Wan 2.1 + HumanOrbit's LoRA), or "wan22-orbit" / "wan22-rotate" (Wan 2.2 + an orbit
+    or turntable LoRA; `subject` names what's in the photo, e.g. "sneaker", so it works on objects too).
     Needs both apps deployed (make.py does that). Progress goes to /<name>/status.json."""
     runs = list(dict.fromkeys([spec["base"], *(t["name"] for t in spec["tiles"])])) if spec else [name]
     try:
         if not skip_orbits:
-            _status(name, "orbit", f"Modal A100: {len(runs)} HumanOrbit orbit(s) + cameras, in parallel")
-            orbit = modal.Function.from_name("splat-people-orbit", "orbit")
-            calls = [orbit.spawn([r], fast, 81, 50, 5.0, "", False, area) for r in runs]
+            if orbit_model == "humanorbit":
+                _status(name, "orbit", f"Modal A100: {len(runs)} HumanOrbit orbit(s) + cameras, in parallel")
+                orbit = modal.Function.from_name("splat-people-orbit", "orbit")
+                calls = [orbit.spawn([r], fast, 81, 50, 5.0, "", False, area) for r in runs]
+            else:
+                lora = orbit_model.split("-", 1)[1]
+                _status(name, "orbit", f"Modal A100: {len(runs)} Wan 2.2 {lora} video(s) + cameras, in parallel")
+                orbit = modal.Function.from_name("splat-people-orbit", "orbit22")
+                calls = [orbit.spawn([r], lora, subject, area, fast) for r in runs]
             for c in calls:
                 c.get()
         _status(name, "train", f"Modal L40S: cut-outs + a splat for each of {len(runs)} orbit(s)")

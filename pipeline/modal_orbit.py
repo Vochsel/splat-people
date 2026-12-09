@@ -183,3 +183,170 @@ def orbit(names: list, fast: bool = True, frames: int = 81, steps: int = 50, cfg
 def test(names: str, fast: bool = True, keep_bg: bool = False, area: int = 921600):
     """Orbit + cameras only, for images already uploaded to /_humanorbit_in/."""
     orbit.remote(names.split(","), fast, 81, 50, 5.0, "", keep_bg, area)
+
+
+# --- Wan 2.2 orbits ---------------------------------------------------------------------------------------------
+# The same job as `orbit`, with the video made by Wan 2.2 I2V A14B + an orbit LoRA instead of HumanOrbit's Wan 2.1
+# LoRA. HumanOrbit's own preprocessing, SAM 2 masks and VGGT camera solve stay, so the two compare directly and the
+# splat side (modal_splat.py) doesn't change. Works on objects too: nothing here is specific to people.
+#
+#     uv run modal run pipeline/modal_orbit.py::fetch_wan22                   # once: ~130 GB to the models volume
+#     uv run modal run pipeline/modal_orbit.py::test22 --names ben-w22 --lora orbit
+
+WAN22 = "/models/Wan2.2-I2V-A14B-Diffusers"
+W22_LORAS = "/models/wan22_loras"
+STAGE = "/vol/_orbit22"
+# name -> (repo, high-noise file, low-noise file, trigger prompt)
+LORAS = {
+    # a camera orbit (ostris, Apache-2.0)
+    "orbit": ("ostris/wan22_i2v_14b_orbit_shot_lora", "wan22_14b_i2v_orbit_high_noise.safetensors",
+              "wan22_14b_i2v_orbit_low_noise.safetensors",
+              "orbit 360. The camera makes one smooth, complete 360 degree orbit around the {subject}, which stays "
+              "perfectly still in the same pose. Plain studio backdrop, even lighting."),
+    # the subject turns on the spot (artificialguybr / Redmond, CC0)
+    "rotate": ("artificialguybr/360Rotation-Redmond-WAN2-I2V-14B", "[WAN2.2]360Rotation_Redmond_high_noise.safetensors",
+               "[WAN2.2]360Rotation_Redmond_low_noise.safetensors",
+               "360 Rotation. The {subject} turns one full, smooth 360 degree rotation in place, holding the same "
+               "pose. The camera stays still. Plain studio backdrop, even lighting."),
+}
+LIGHTNING = ("lightx2v/Wan2.2-Lightning", "Wan2.2-I2V-A14B-4steps-lora-rank64-Seko-V1/high_noise_model.safetensors",
+             "Wan2.2-I2V-A14B-4steps-lora-rank64-Seko-V1/low_noise_model.safetensors")
+NEGATIVE = ("色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，"
+            "残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，"
+            "背景人很多，倒着走")
+
+wan22_image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .apt_install("ffmpeg")
+    .pip_install("torch==2.8.0", "diffusers==0.43.0", "transformers>=5.0", "huggingface_hub>=1.32", "peft>=0.17", "accelerate>=1.0",
+                 "ftfy", "sentencepiece", "protobuf", "imageio", "imageio-ffmpeg", "huggingface_hub", "pillow",
+                 "numpy")
+    .env({"HF_HOME": "/models/_cache/hf"})
+)
+
+
+@app.function(image=wan22_image, volumes={"/models": models}, cpu=8, memory=32768, timeout=6 * 3600)
+def fetch_wan22():
+    from huggingface_hub import hf_hub_download, snapshot_download
+
+    snapshot_download("Wan-AI/Wan2.2-I2V-A14B-Diffusers", local_dir=WAN22, ignore_patterns=["assets/*", "examples/*"])
+    models.commit()
+    for repo, *files in [LIGHTNING, *(v[:3] for v in LORAS.values())]:
+        for f in files:
+            hf_hub_download(repo, f, local_dir=f"{W22_LORAS}/{repo.split('/')[1]}")
+    models.commit()
+
+
+@app.function(image=image, volumes={"/models": models, "/vol": vol}, cpu=8, memory=16384, timeout=1800)
+def prep22(names: list):
+    """HumanOrbit's own preprocessing (cut-out, centred, feet at the bottom, on its grey) -> /vol/_orbit22/<name>."""
+    import shutil
+    import subprocess
+
+    vol.reload()
+    src = Path("/tmp/in")
+    shutil.rmtree(src, ignore_errors=True)
+    src.mkdir()
+    for n in names:
+        shutil.rmtree(f"{STAGE}/{n}", ignore_errors=True)
+        shutil.copy(f"/vol/_humanorbit_in/{n}.png", src / f"{n}.png")
+    subprocess.run(["python", "-c", "import argparse, image_utils; image_utils.preprocess(argparse.Namespace("
+                    f"image_dir='{src}', output_dir='{STAGE}', remove_bg=True))"],
+                   cwd=f"{REPO}/DiffSynth-Studio", check=True)
+    vol.commit()
+
+
+@app.function(image=wan22_image, volumes={"/models": models, "/vol": vol}, gpu="A100-80GB", memory=196608,
+              timeout=2 * 3600)
+def video22(names: list, lora: str = "orbit", subject: str = "person", area: int = 921600, frames: int = 81,
+            steps: int = 4, fast: bool = True, lora_scale: float = 1.0):
+    """Wan 2.2 I2V A14B + an orbit LoRA: /vol/_orbit22/<name>/orbit/preprocessed_image.jpg -> 81 frames.
+    fast: the Lightning 4-step LoRAs (guidance 1). Otherwise 40 steps at guidance 3.5."""
+    import imageio
+    import numpy as np
+    import torch
+    from diffusers import WanImageToVideoPipeline
+    from PIL import Image
+
+    vol.reload()
+    pipe = WanImageToVideoPipeline.from_pretrained(WAN22, torch_dtype=torch.bfloat16)
+    repo, hi, lo, prompt = LORAS[lora]
+    adapters, weights = [], []
+
+    def add(repo, hi, lo, name, w):
+        d = f"{W22_LORAS}/{repo.split('/')[1]}"
+        pipe.load_lora_weights(d, weight_name=hi, adapter_name=name)
+        pipe.load_lora_weights(d, weight_name=lo, adapter_name=f"{name}_2", load_into_transformer_2=True)
+        adapters.extend([name, f"{name}_2"])
+        weights.extend([w, w])
+
+    add(repo, hi, lo, lora, lora_scale)
+    if fast:
+        add(*LIGHTNING, "lightning", 1.0)
+    pipe.set_adapters(adapters, adapter_weights=weights)
+    print("adapters:", pipe.get_list_adapters())
+    pipe.enable_model_cpu_offload()
+    g = 1.0 if fast else 3.5
+    for n in names:
+        orbit = Path(f"{STAGE}/{n}/orbit")
+        img = Image.open(orbit / "preprocessed_image.jpg").convert("RGB")
+        aspect = img.height / img.width
+        h = round(np.sqrt(area * aspect) / 16) * 16
+        w = round(np.sqrt(area / aspect) / 16) * 16
+        out = pipe(image=img.resize((w, h), Image.LANCZOS), prompt=prompt.format(subject=subject),
+                   negative_prompt=NEGATIVE, height=h, width=w, num_frames=frames, num_inference_steps=40 if not fast
+                   else steps, guidance_scale=g, guidance_scale_2=g,
+                   generator=torch.Generator("cpu").manual_seed(0)).frames[0]
+        video = [(np.clip(f, 0, 1) * 255).round().astype(np.uint8) for f in out]
+        for d in ("images_original", "images_png"):
+            (orbit / d).mkdir(exist_ok=True)
+        for i, f in enumerate(video):
+            imageio.imwrite(orbit / "images_original" / f"{i:03d}.jpg", f, quality=98)
+            imageio.imwrite(orbit / "images_png" / f"{i:03d}.png", f)
+        imageio.mimwrite(orbit / "results_original.mp4", video, fps=16, quality=9)
+        print(f"{n}: {len(video)} frames at {w}x{h}")
+    vol.commit()
+
+
+@app.function(image=image, volumes={"/models": models, "/vol": vol}, gpu="L40S", timeout=3600)
+def finish22(names: list):
+    """HumanOrbit's SAM 2 masks and VGGT + bundle-adjusted cameras on the Wan 2.2 frames -> /vol/_humanorbit/<name>."""
+    import shutil
+    import subprocess
+
+    vol.reload()
+    out = Path("/tmp/ho_out")
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir()
+    for n in names:
+        shutil.copytree(f"{STAGE}/{n}", out / n)
+    subprocess.run(["python", "-c", "import argparse, image_utils; image_utils.postprocess(argparse.Namespace("
+                    f"output_dir='{out}', sam2_path='{CK}/sam2.1_hiera_tiny.pt'))"],
+                   cwd=f"{REPO}/DiffSynth-Studio", check=True)
+    subprocess.run(["python", "run_vggt_colmap_ba_uniform.py", "--input_dir", str(out), "--shared_camera"],
+                   cwd=f"{REPO}/vggt", check=True)
+    dest = Path("/vol/_humanorbit")
+    dest.mkdir(exist_ok=True)
+    for n in names:
+        shutil.rmtree(dest / n, ignore_errors=True)
+        shutil.copytree(out / n, dest / n)
+    vol.commit()
+
+
+@app.function(image=image, volumes={"/vol": vol}, timeout=3 * 3600)
+def orbit22(names: list, lora: str = "orbit", subject: str = "person", area: int = 921600, fast: bool = True):
+    """The whole Wan 2.2 orbit: prep (CPU) -> video (A100) -> masks + cameras (L40S). Same outputs as `orbit`."""
+    prep22.remote(names)
+    video22.remote(names, lora, subject, area, fast=fast)
+    finish22.remote(names)
+
+
+@app.local_entrypoint()
+def test22(names: str, lora: str = "orbit", subject: str = "person", area: int = 921600, video_only: bool = False):
+    """Wan 2.2 orbit (+ cameras) for images already uploaded to /_humanorbit_in/."""
+    ns = names.split(",")
+    if video_only:
+        prep22.remote(ns)
+        video22.remote(ns, lora, subject, area)
+    else:
+        orbit22.remote(ns, lora, subject, area)

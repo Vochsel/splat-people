@@ -77,7 +77,8 @@ def make_front(name: str, prompt: str | None = None, pose: str | None = None, fr
         Image.open(front).convert("RGB").save(dest)
         return dest
     tmp = out / "front.download"
-    default = "Portrait photo of this person" if framing == "head" else "Full-body photo of this person"
+    default = {"head": "Portrait photo of this person", "object": "Photo of this object"}.get(
+        framing, "Full-body photo of this person")
     used = images.generate(images.prompt_for(prompt or default, pose, framing), tmp, backend, model, ref, framing)
     Image.open(io.BytesIO(tmp.read_bytes())).convert("RGB").save(dest)
     tmp.unlink()
@@ -95,7 +96,7 @@ def deploy():
 
 
 def start(name: str, single: bool = False, collar: int | None = None, area: int = 921600,
-          sh_degree: int = 0) -> str:
+          sh_degree: int = 0, orbit_model: str = "humanorbit", subject: str = "person") -> str:
     """Upload out/<name>/front.png (and its head close-up) and spawn the end-to-end job on Modal.
     The apps must be deployed. Returns the Modal call id; progress lands in /<name>/status.json on the volume."""
     import modal
@@ -116,9 +117,11 @@ def start(name: str, single: bool = False, collar: int | None = None, area: int 
             b.put_file(out / "tile_head.png", f"/_humanorbit_in/{spec['tiles'][0]['name']}.png")
         else:
             b.put_file(front, f"/_humanorbit_in/{name}.png")
-    call = modal.Function.from_name("splat-people", "person").spawn(name, spec, area, True, sh_degree)
+    call = modal.Function.from_name("splat-people", "person").spawn(name, spec, area, True, sh_degree, False,
+                                                                     orbit_model, subject)
     (out / "run.json").write_text(json.dumps({"call": call.object_id, "spec": spec, "area": area,
-                                              "sh_degree": sh_degree}, indent=1))
+                                              "sh_degree": sh_degree, "orbit_model": orbit_model,
+                                              "subject": subject}, indent=1))
     return call.object_id
 
 
@@ -143,6 +146,10 @@ def main():
     p.add_argument("--sh-degree", type=int, default=0,
                    help="0 = one colour per splat. Higher lets colour change with angle, which mostly paints the "
                         "frames' disagreements back in")
+    p.add_argument("--orbit-model", default="humanorbit", choices=["humanorbit", "wan22-orbit", "wan22-rotate"],
+                   help="what makes the orbit video: HumanOrbit (Wan 2.1), or Wan 2.2 with a camera-orbit or "
+                        "turntable LoRA (needs `modal run pipeline/modal_orbit.py::fetch_wan22` once)")
+    p.add_argument("--subject", default="person", help="what's in the photo, for the Wan 2.2 prompt (e.g. sneaker)")
     p.add_argument("--no-deploy", action="store_true", help="the Modal apps are already deployed with this code")
     a = p.parse_args()
 
@@ -156,7 +163,7 @@ def main():
         return
     if not a.no_deploy:
         deploy()
-    call = start(a.name, a.single or a.headshot, a.collar, a.area, a.sh_degree)
+    call = start(a.name, a.single or a.headshot, a.collar, a.area, a.sh_degree, a.orbit_model, a.subject)
     print(f"started {a.name} on Modal ({call}). It runs without this computer.\n"
           f"  uv run pipeline/sync.py {a.name} --watch")
 

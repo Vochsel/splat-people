@@ -2,7 +2,17 @@
   "name": "splat-people-viewer",
   "private": true,
   "type": "module",
-  "scripts": { "dev": "vite", "build": "vite build", "preview": "vite preview" },
-  "dependencies": { "@sparkjsdev/spark": "2.4.0", "three": "0.180.0" },
-  "devDependencies": { "vite": "8.3.6" }
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@sparkjsdev/spark": "2.4.0",
+    "mediabunny": "^1.66.5",
+    "three": "0.180.0"
+  },
+  "devDependencies": {
+    "vite": "8.3.6"
+  }
 }

@@ -21,7 +21,7 @@ DEFAULT_MODEL = {"gateway": "openai/gpt-image-2.6-flare", "fal": "openai/gpt-ima
 REF_MODEL = {"gateway": "google/gemini-3-pro-image", "fal": "openai/gpt-image-2.6/flare/edit"}
 REF_PROMPT = ("The same person as in the reference photo, exactly: same face, eyes, nose, smile lines, hair, beard, "
               "skin tone and build. Keep their identity; only the framing, pose, clothes and setting change")
-SIZES = {"body": ((1088, 1920), "9:16"), "head": ((1088, 1360), "4:5")}  # HumanOrbit rescales to 720p anyway
+SIZES = {"body": ((1088, 1920), "9:16"), "head": ((1088, 1360), "4:5"), "object": ((1360, 1360), "1:1")}  # HumanOrbit rescales to 720p anyway
 
 # What makes a good input for HumanOrbit: whole body in frame, feet visible, a neutral pose it can hold through
 # the orbit, a plain backdrop it can cut out cleanly, and even light (it was trained on rendered scans).
@@ -32,6 +32,11 @@ STYLE = (
     "even diffuse lighting, no hard shadows, sharp focus, photorealistic, 85mm lens."
 )
 A_POSE = "the person stands in a relaxed A-pose, arms slightly away from the body"
+# an object: product-shot framing, whole thing in view, nothing touching the edges
+OBJECT_STYLE = (
+    "Studio product photograph of the whole object, centred, with space around it, slightly above eye level. "
+    "Plain seamless light-grey backdrop, soft even diffuse lighting, no hard shadows, sharp focus, photorealistic."
+)
 # head and shoulders only: one orbit of the face, no full body (faster, and the face gets the whole frame)
 HEAD_STYLE = (
     "Head-and-shoulders studio portrait, framed from the top of the chest up with a little space above the head, "
@@ -46,6 +51,8 @@ def prompt_for(person: str, pose: str | None = None, framing: str = "body") -> s
     framing="head": a head-and-shoulders portrait instead of the full body."""
     if framing == "head":
         return f"{person}. {HEAD_STYLE}"
+    if framing == "object":
+        return f"{person}. {OBJECT_STYLE}"
     return f"{person}. {STYLE.replace(A_POSE, pose) if pose else STYLE}"
 
 
