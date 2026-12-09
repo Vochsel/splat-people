@@ -66,6 +66,60 @@ def tile_spec(name: str, front: Path, out: Path, collar: int | None = None) -> d
         {"name": base, "box": [0, 0, w, h], "span": [c - half, h]}]}
 
 
+def make_front(name: str, prompt: str | None = None, pose: str | None = None, front: Path | None = None,
+               ref: Path | None = None, backend: str | None = None, model: str | None = None) -> Path:
+    """out/<name>/front.png: copied from `front`, or generated (from `prompt`, or drawn from the `ref` photo)."""
+    out = ROOT / "out" / name
+    out.mkdir(parents=True, exist_ok=True)
+    dest = out / "front.png"
+    if front:
+        Image.open(front).convert("RGB").save(dest)
+        return dest
+    tmp = out / "front.download"
+    used = images.generate(images.prompt_for(prompt or "Full-body photo of this person", pose), tmp, backend, model,
+                           ref)
+    Image.open(io.BytesIO(tmp.read_bytes())).convert("RGB").save(dest)
+    tmp.unlink()
+    (out / "prompt.json").write_text(json.dumps({"prompt": prompt, "pose": pose, "model": used}, indent=1))
+    return dest
+
+
+def deploy():
+    """Deploy both Modal apps with the current code."""
+    for f in ("modal_orbit.py", "modal_splat.py"):
+        print(f"deploying {f}")
+        subprocess.run(["uv", "run", "modal", "deploy", str(Path(__file__).parent / f)], check=True,
+                       stdout=subprocess.DEVNULL)
+
+
+def start(name: str, single: bool = False, collar: int | None = None, area: int = 921600,
+          sh_degree: int = 0) -> str:
+    """Upload out/<name>/front.png (and its head close-up) and spawn the end-to-end job on Modal.
+    The apps must be deployed. Returns the Modal call id; progress lands in /<name>/status.json on the volume."""
+    import modal
+    import modal_splat as ms
+
+    out = ROOT / "out" / name
+    front = out / "front.png"
+    spec = None if single else tile_spec(name, front, out, collar)
+    if spec:
+        (out / "tiles.json").write_text(json.dumps(spec, indent=1))
+    for f in ("metrics.json", "orbit.mp4"):
+        (out / f).unlink(missing_ok=True)
+    (out / "status.json").write_text(json.dumps({"step": "orbit", "state": "live", "message": "Started on Modal"}))
+    with ms.vol.batch_upload(force=True) as b:
+        b.put_file(out / "status.json", f"/{name}/status.json")  # never sync a previous run's "done"
+        if spec:
+            b.put_file(front, f"/_humanorbit_in/{spec['base']}.png")
+            b.put_file(out / "tile_head.png", f"/_humanorbit_in/{spec['tiles'][0]['name']}.png")
+        else:
+            b.put_file(front, f"/_humanorbit_in/{name}.png")
+    call = modal.Function.from_name("splat-people", "person").spawn(name, spec, area, True, sh_degree)
+    (out / "run.json").write_text(json.dumps({"call": call.object_id, "spec": spec, "area": area,
+                                              "sh_degree": sh_degree}, indent=1))
+    return call.object_id
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("name", help="a short id for this person, e.g. alex")
@@ -88,49 +142,18 @@ def main():
     p.add_argument("--no-deploy", action="store_true", help="the Modal apps are already deployed with this code")
     a = p.parse_args()
 
-    out = ROOT / "out" / a.name
-    out.mkdir(parents=True, exist_ok=True)
-    front = out / "front.png"
-    if a.front:
-        Image.open(a.front).convert("RGB").save(front)
-    elif not front.exists():
-        if not a.prompt and not a.ref:
+    front = ROOT / "out" / a.name / "front.png"
+    if a.front or not front.exists():
+        if not (a.prompt or a.ref or a.front):
             p.error(f"give a prompt, --ref or --front (no {front} yet)")
-        tmp = out / "front.download"
-        used = images.generate(images.prompt_for(a.prompt or "Full-body photo of this person", a.pose), tmp,
-                               a.backend, a.model, a.ref)
-        Image.open(io.BytesIO(tmp.read_bytes())).convert("RGB").save(front)
-        tmp.unlink()
-        (out / "prompt.json").write_text(json.dumps({"prompt": a.prompt, "pose": a.pose, "model": used}, indent=1))
+        make_front(a.name, a.prompt, a.pose, a.front, a.ref, a.backend, a.model)
     if a.images_only:
         print(f"Check {front}, then: uv run pipeline/make.py {a.name}")
         return
-
-    import modal
-    import modal_splat as ms
-
-    spec = None if a.single else tile_spec(a.name, front, out, a.collar)
-    if spec:
-        (out / "tiles.json").write_text(json.dumps(spec, indent=1))
     if not a.no_deploy:
-        for f in ("modal_orbit.py", "modal_splat.py"):
-            print(f"deploying {f}")
-            subprocess.run(["uv", "run", "modal", "deploy", str(Path(__file__).parent / f)], check=True,
-                           stdout=subprocess.DEVNULL)
-    for f in ("metrics.json", "orbit.mp4"):
-        (out / f).unlink(missing_ok=True)
-    (out / "status.json").write_text(json.dumps({"step": "orbit", "state": "live", "message": "Started on Modal"}))
-    with ms.vol.batch_upload(force=True) as b:
-        b.put_file(out / "status.json", f"/{a.name}/status.json")  # never sync a previous run's "done"
-        if spec:
-            b.put_file(front, f"/_humanorbit_in/{spec['base']}.png")
-            b.put_file(out / "tile_head.png", f"/_humanorbit_in/{spec['tiles'][0]['name']}.png")
-        else:
-            b.put_file(front, f"/_humanorbit_in/{a.name}.png")
-    call = modal.Function.from_name("splat-people", "person").spawn(a.name, spec, a.area, True, a.sh_degree)
-    (out / "run.json").write_text(json.dumps({"call": call.object_id, "spec": spec, "area": a.area,
-                                              "sh_degree": a.sh_degree}, indent=1))
-    print(f"started {a.name} on Modal ({call.object_id}). It runs without this computer.\n"
+        deploy()
+    call = start(a.name, a.single, a.collar, a.area, a.sh_degree)
+    print(f"started {a.name} on Modal ({call}). It runs without this computer.\n"
           f"  uv run pipeline/sync.py {a.name} --watch")
 
 

@@ -12,12 +12,15 @@
     // transparent background to ../out/_turntable/<name>/ through the dev server. Then:
     //   ffmpeg -framerate 30 -i out/_turntable/<name>/%04d.png -c:v libx264 -crf 16 -pix_fmt yuv420p <name>.mp4
     // URL: /turntable.html?name=walt&w=720&h=1080&seconds=6&push=1   (push: dolly in to the face in the 2nd half)
+    //   extra=2: keep turning for 2 more seconds after the full turn (in close-up, with push)
+    //   from=180: start at that frame, to add frames to a capture without redoing it
     import * as THREE from "three";
     import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
 
     const q = new URLSearchParams(location.search);
     const name = q.get("name"), W = +(q.get("w") || 720), H = +(q.get("h") || 1080);
     const fps = +(q.get("fps") || 30), frames = Math.round(+(q.get("seconds") || 6) * fps), push = q.get("push") === "1";
+    const total = frames + Math.round(+(q.get("extra") || 0) * fps), from = +(q.get("from") || 0);
     const status = document.getElementById("status");
 
     const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: true, preserveDrawingBuffer: true });
@@ -43,7 +46,7 @@
 
     const ease = (t) => t * t * (3 - 2 * t);
     const tick = () => new Promise((r) => requestAnimationFrame(r));
-    for (let i = 0; i < frames; i++) {
+    for (let i = from; i < total; i++) {
       const t = i / frames;
       const a = t * 2 * Math.PI;  // one full turn
       const k = push ? ease(Math.min(1, Math.max(0, (t - 0.45) / 0.45))) : 0;  // dolly in over the second half
@@ -55,9 +58,9 @@
       renderer.render(scene, camera);
       const blob = await new Promise((r) => renderer.domElement.toBlob(r, "image/png"));
       await fetch(`/api/frame?name=${encodeURIComponent(name)}&i=${i}`, { method: "POST", body: blob });
-      status.textContent = `${name} ${i + 1}/${frames}`;
+      status.textContent = `${name} ${i + 1}/${total}`;
     }
-    status.textContent = `done ${name} ${frames}`;
+    status.textContent = `done ${name} ${total}`;
     document.title = `done ${name}`;
   </script>
 </body>

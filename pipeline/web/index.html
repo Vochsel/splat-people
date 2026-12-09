@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>splat-people</title>
+  <style>
+    :root { --bg: #0d0d0f; --card: #16161a; --line: #2a2a31; --dim: #8a8a96; --fg: #ececf1; --accent: #f5d76e; --ok: #6ee7a8; --bad: #ff7a7a; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.45 system-ui, sans-serif; }
+    main { max-width: 1000px; margin: 0 auto; padding: 32px 20px 80px; }
+    h1 { font-size: 22px; margin: 0 0 4px; }
+    h1 + p { color: var(--dim); margin: 0 0 24px; }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px; margin-bottom: 16px; }
+    .tabs { display: flex; gap: 6px; margin-bottom: 14px; }
+    button, .btn { background: #222229; color: var(--fg); border: 1px solid var(--line); border-radius: 999px; padding: 8px 14px; cursor: pointer; font: inherit; }
+    button:hover { border-color: #444; }
+    button.on { background: var(--fg); color: #111; }
+    button.go { background: var(--accent); color: #111; border-color: var(--accent); font-weight: 600; }
+    button:disabled { opacity: .45; cursor: default; }
+    .new { display: grid; grid-template-columns: 260px 1fr; gap: 18px; }
+    .shot { aspect-ratio: 3/4; background: #0b0b0d; border: 1px dashed var(--line); border-radius: 10px; overflow: hidden; display: grid; place-items: center; color: var(--dim); position: relative; }
+    .shot video, .shot img { width: 100%; height: 100%; object-fit: cover; }
+    .shot video.mirror { transform: scaleX(-1); }
+    .shot .bar { position: absolute; bottom: 10px; left: 0; right: 0; display: flex; justify-content: center; gap: 6px; }
+    label { display: block; color: var(--dim); font-size: 12px; margin: 0 0 4px; }
+    input[type=text], textarea { width: 100%; background: #0b0b0d; color: var(--fg); border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; font: inherit; }
+    textarea { min-height: 84px; resize: vertical; }
+    .field { margin-bottom: 12px; }
+    .hint { color: var(--dim); font-size: 12px; margin-top: 4px; }
+    .check { display: flex; gap: 8px; align-items: center; color: var(--dim); font-size: 13px; margin-bottom: 12px; }
+    .err { color: var(--bad); font-size: 13px; min-height: 18px; }
+    .run .head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+    .run h2 { font-size: 16px; margin: 0; }
+    .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #2a2a31; color: var(--dim); }
+    .pill.live { background: #3a3315; color: var(--accent); }
+    .pill.review { background: #1d2c3f; color: #8cc4ff; }
+    .pill.done { background: #15301f; color: var(--ok); }
+    .pill.error { background: #3a1a1a; color: var(--bad); }
+    .msg { color: var(--dim); margin-bottom: 12px; }
+    .steps { display: flex; gap: 4px; margin-bottom: 14px; }
+    .step { flex: 1; font-size: 12px; padding: 6px 8px; border-radius: 8px; background: #1d1d22; color: var(--dim); position: relative; overflow: hidden; }
+    .step b { display: block; font-weight: 600; }
+    .step.done { background: #15301f; color: var(--ok); }
+    .step.live { background: #3a3315; color: var(--accent); }
+    .step.live::after { content: ""; position: absolute; left: 0; bottom: 0; height: 2px; width: 30%; background: var(--accent); animation: slide 1.4s ease-in-out infinite; }
+    .step.error { background: #3a1a1a; color: var(--bad); }
+    @keyframes slide { from { left: -30%; } to { left: 100%; } }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
+    figure { margin: 0; }
+    figure img, figure video, figure .ph { width: 100%; aspect-ratio: 9/16; object-fit: cover; border-radius: 8px; background: #0b0b0d; display: block; }
+    figure .ph { display: grid; place-items: center; color: var(--dim); font-size: 12px; text-align: center; padding: 10px; }
+    figcaption { color: var(--dim); font-size: 12px; margin-top: 4px; }
+    .actions { display: flex; gap: 8px; align-items: center; margin-top: 14px; flex-wrap: wrap; }
+    #viewer { position: fixed; inset: 0; background: var(--bg); display: none; z-index: 10; }
+    #viewer.open { display: block; }
+    #viewer .top { position: fixed; top: 14px; left: 16px; right: 16px; display: flex; justify-content: space-between; align-items: center; z-index: 11; }
+    #viewer canvas { display: block; }
+    .empty { color: var(--dim); text-align: center; padding: 20px; }
+  </style>
+  <script type="importmap">
+    { "imports": {
+        "three": "/vendor/three/build/three.module.js",
+        "three/addons/": "/vendor/three/examples/jsm/",
+        "@sparkjsdev/spark": "/vendor/@sparkjsdev/spark/dist/spark.module.js" } }
+  </script>
+</head>
+<body>
+<main>
+  <h1>splat-people</h1>
+  <p>One photo of a person in, a 3D Gaussian splat out. The front image is made here; the orbit and the splat run on Modal.</p>
+
+  <section class="card">
+    <div class="tabs">
+      <button data-src="webcam" class="on">Webcam</button>
+      <button data-src="upload">Upload a photo</button>
+      <button data-src="prompt">Describe someone</button>
+    </div>
+    <div class="new">
+      <div>
+        <div class="shot" id="shot">
+          <span id="shotText">Starting camera…</span>
+          <video id="cam" class="mirror" autoplay muted playsinline hidden></video>
+          <img id="preview" hidden />
+          <div class="bar" id="camBar"><button id="snap">Take photo</button><button id="retake" hidden>Retake</button></div>
+        </div>
+        <input type="file" id="file" accept="image/*" hidden />
+      </div>
+      <div>
+        <div class="field"><label for="name">Name</label><input type="text" id="name" placeholder="ben" /></div>
+        <div class="field">
+          <label for="prompt" id="promptLabel">What they're wearing (optional)</label>
+          <textarea id="prompt" placeholder="navy overshirt, white tee, dark jeans, white sneakers"></textarea>
+          <div class="hint" id="promptHint">An image model draws them full body, standing in an A-pose on a plain backdrop. That's what the orbit model wants.</div>
+        </div>
+        <div class="check" id="fullRow" hidden><input type="checkbox" id="full" /><label for="full" style="margin:0">This is already a full-body photo (feet in frame, plain backdrop): use it as is</label></div>
+        <div class="err" id="err"></div>
+        <button class="go" id="create" disabled>Make the front image</button>
+      </div>
+    </div>
+  </section>
+
+  <div id="runs"></div>
+</main>
+
+<div id="viewer"><div class="top"><span id="vstatus"></span><button id="vclose">Close</button></div></div>
+
+<script type="module">
+const $ = (id) => document.getElementById(id);
+let src = "webcam", image = null, stream = null;
+
+// --- the new-run form -------------------------------------------------------------------------------------------
+async function camera(on) {
+  if (!on) { stream?.getTracks().forEach((t) => t.stop()); stream = null; $("cam").hidden = true; return; }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 960, facingMode: "user" } });
+    $("cam").srcObject = stream; $("cam").hidden = false; $("shotText").hidden = true;
+  } catch (e) { $("shotText").textContent = `No camera: ${e.message}`; }
+}
+
+function setSource(s) {
+  src = s; image = null;
+  document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.src === s));
+  $("preview").hidden = true; $("retake").hidden = true; $("snap").hidden = s !== "webcam";
+  $("camBar").hidden = s === "prompt";
+  $("fullRow").hidden = s !== "upload";
+  $("shotText").hidden = false;
+  $("shotText").textContent = s === "webcam" ? "Starting camera…" : s === "upload" ? "Click to choose a photo" : "No photo: the image model makes someone up";
+  $("promptLabel").textContent = s === "prompt" ? "Who to generate" : "What they're wearing (optional)";
+  $("prompt").placeholder = s === "prompt" ? "photo of a 34 year old man, short curly black hair, olive chore jacket, dark jeans" : "navy overshirt, white tee, dark jeans, white sneakers";
+  camera(s === "webcam");
+  update();
+}
+
+function update() {
+  const ok = src === "prompt" ? $("prompt").value.trim() : image;
+  $("create").disabled = !ok;
+  $("prompt").disabled = src === "upload" && $("full").checked;
+}
+
+$("snap").onclick = () => {
+  const v = $("cam"), c = document.createElement("canvas");
+  c.width = v.videoWidth; c.height = v.videoHeight;
+  c.getContext("2d").drawImage(v, 0, 0);
+  image = c.toDataURL("image/jpeg", 0.92);
+  $("preview").src = image; $("preview").hidden = false; v.hidden = true;
+  $("snap").hidden = true; $("retake").hidden = false; update();
+};
+$("retake").onclick = () => { image = null; $("preview").hidden = true; $("cam").hidden = false; $("snap").hidden = false; $("retake").hidden = true; update(); };
+$("shot").onclick = (e) => { if (src === "upload" && e.target.tagName !== "BUTTON") $("file").click(); };
+$("file").onchange = () => {
+  const f = $("file").files[0]; if (!f) return;
+  const r = new FileReader();
+  r.onload = () => { image = r.result; $("preview").src = image; $("preview").hidden = false; $("shotText").hidden = true; update(); };
+  r.readAsDataURL(f);
+};
+$("prompt").oninput = update; $("full").onchange = update;
+document.querySelectorAll(".tabs button").forEach((b) => (b.onclick = () => setSource(b.dataset.src)));
+
+$("create").onclick = async () => {
+  $("err").textContent = ""; $("create").disabled = true;
+  const outfit = $("prompt").value.trim();
+  const source = src === "prompt" ? "prompt" : src === "upload" && $("full").checked ? "full" : "ref";
+  const prompt = source === "prompt" ? outfit : outfit ? `Full-body photo of this person, wearing ${outfit}` : "";
+  const r = await fetch("/api/runs", { method: "POST", body: JSON.stringify({ name: $("name").value || "person", source, prompt, image }) });
+  const j = await r.json();
+  if (!r.ok) { $("err").textContent = j.error; $("create").disabled = false; return; }
+  setSource(src); $("name").value = ""; poll();
+};
+
+// --- runs -------------------------------------------------------------------------------------------------------
+const STEPS = [["front", "Front image", "~1 min"], ["review", "Your check", ""], ["orbit", "Orbits · A100", "~5–10 min"],
+               ["train", "Splats · L40S", "~7 min"], ["merge", "Merge", "~2 min"], ["done", "Done", ""]];
+const els = new Map();
+const fmt = (s) => s < 60 ? `${Math.round(s)}s` : `${Math.floor(s / 60)}m ${String(Math.round(s % 60)).padStart(2, "0")}s`;
+
+function stepState(run, i) {
+  const st = run.status, cur = STEPS.findIndex(([k]) => k === st?.step);
+  if (run.splat || st?.state === "done") return "done";
+  if (i < cur) return "done";
+  if (i === cur) return st.state === "error" ? "error" : st.state === "review" ? "live" : "live";
+  return "";
+}
+
+function stepTime(run, i) {
+  const tl = run.timeline || {}, k = STEPS[i][0], t0 = tl[k];
+  if (!t0) return STEPS[i][2];
+  const next = STEPS.slice(i + 1).map(([n]) => tl[n]).find(Boolean);
+  const live = stepState(run, i) === "live";
+  return k === "done" || k === "review" && !next ? "" : fmt((next || (live ? Date.now() / 1000 : t0)) - t0);
+}
+
+function render(run, pos, root) {
+  let el = els.get(run.name);
+  if (!el) {
+    el = document.createElement("section");
+    el.className = "card run";
+    el.innerHTML = `<div class="head"><h2></h2><span class="pill"></span></div><div class="msg"></div><div class="steps"></div><div class="grid"></div><div class="actions"></div>`;
+    el.querySelector("h2").textContent = run.name;
+    els.set(run.name, el);
+  }
+  if (root.children[pos] !== el) root.insertBefore(el, root.children[pos] || null);
+  const st = run.status || {}, state = run.splat ? "done" : st.state || "unknown";
+  const pill = el.querySelector(".pill");
+  pill.className = `pill ${state}`;
+  pill.textContent = { done: "splat ready", error: "error", review: "waiting for you", live: "in progress" }[state] || state;
+  el.querySelector(".msg").textContent = run.splat ? "Done. Open it in 3D below." : st.message || "";
+  el.querySelector(".steps").innerHTML = STEPS.map(([k, label], i) =>
+    `<div class="step ${stepState(run, i)}"><b>${label}</b>${stepTime(run, i)}</div>`).join("");
+
+  const f = run.files, want = [];
+  if (f["upload.jpg"] || f["upload.png"]) want.push(["upload." + (f["upload.png"] ? "png" : "jpg"), "Your photo"]);
+  want.push(["front.png", "Front image"]);
+  if (f["tile_head.png"]) want.push(["tile_head.png", "Head close-up"]);
+  if (f["run.json"]) want.push(["orbit.mp4", "Full-body orbit"]);
+  const grid = el.querySelector(".grid");
+  while (grid.children.length > want.length) grid.lastChild.remove();
+  want.forEach(([file, label], i) => {
+    let fig = grid.children[i];
+    if (!fig) { fig = document.createElement("figure"); grid.appendChild(fig); }
+    const key = `${file}:${f[file] || 0}`;
+    if (fig.dataset.key === key) return;
+    fig.dataset.key = key;
+    const url = `/out/${run.name}/${file}?v=${f[file]}`;
+    fig.innerHTML = (!f[file] ? `<div class="ph">${file === "orbit.mp4" ? "appears when the orbit is done" : "working…"}</div>`
+      : file.endsWith(".mp4") ? `<video src="${url}" autoplay loop muted playsinline></video>`
+      : `<a href="${url}" target="_blank"><img src="${url}"></a>`) + `<figcaption>${label}</figcaption>`;
+  });
+
+  const actions = el.querySelector(".actions");
+  const akey = `${state}:${st.step}:${run.splat}`;
+  if (actions.dataset.key !== akey) {
+    actions.dataset.key = akey;
+    actions.innerHTML = "";
+    const canStart = f["front.png"] && (state === "review" || state === "error" && st.step !== "front");
+    if (canStart) {
+      const go = Object.assign(document.createElement("button"), { className: "go", textContent: state === "error" ? "Try again on Modal" : "Looks good: make the splat" });
+      const single = Object.assign(document.createElement("label"), { className: "check", style: "margin:0" });
+      single.innerHTML = `<input type="checkbox"> one orbit only (faster, softer face)`;
+      go.onclick = async () => {
+        go.disabled = true;
+        await fetch(`/api/runs/${run.name}/start`, { method: "POST", body: JSON.stringify({ single: single.querySelector("input").checked }) });
+        poll();
+      };
+      actions.append(go, single);
+      if (state === "review") actions.append(Object.assign(document.createElement("span"), { className: "hint", textContent: "Modal: about a dollar or two of GPU" }));
+    }
+    if (run.splat) {
+      const v = Object.assign(document.createElement("button"), { className: "go", textContent: "Open in 3D" });
+      v.onclick = () => view(run.name);
+      actions.append(v);
+    }
+  }
+}
+
+let runs = [];
+async function poll() {
+  try { runs = await (await fetch("/api/runs")).json(); } catch { return; }
+  const root = $("runs");
+  if (!runs.length) root.innerHTML = `<div class="empty">No runs yet.</div>`;
+  else root.querySelector(".empty")?.remove();
+  runs.forEach((r, i) => render(r, i, root));
+}
+setInterval(poll, 3000);
+setInterval(() => runs.forEach((r, i) => render(r, i, $("runs"))), 1000); // tick the timers
+poll();
+setSource("webcam");
+
+// --- 3D view ----------------------------------------------------------------------------------------------------
+let three;
+async function view(name) {
+  $("viewer").classList.add("open");
+  $("vstatus").textContent = `Loading ${name}…`;
+  if (!three) {
+    const THREE = await import("three");
+    const { OrbitControls } = await import("three/addons/controls/OrbitControls.js");
+    const { SparkRenderer, SplatMesh } = await import("@sparkjsdev/spark");
+    const renderer = new THREE.WebGLRenderer({ antialias: false });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.setSize(innerWidth, innerHeight);
+    $("viewer").appendChild(renderer.domElement);
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0d0d0f);
+    scene.add(new SparkRenderer({ renderer }));
+    const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.01, 100);
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true; controls.autoRotate = true; controls.autoRotateSpeed = 1.5;
+    addEventListener("resize", () => { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); });
+    renderer.setAnimationLoop(() => { if ($("viewer").classList.contains("open")) { controls.update(); renderer.render(scene, camera); } });
+    three = { THREE, SplatMesh, scene, camera, controls, current: null };
+  }
+  const { THREE, SplatMesh, scene, camera, controls } = three;
+  const meta = await (await fetch(`/splats/${name}.json`)).json();
+  const R = meta.rotation;
+  const holder = new THREE.Group();
+  holder.quaternion.setFromRotationMatrix(new THREE.Matrix4().set(R[0][0], R[0][1], R[0][2], 0, R[1][0], R[1][1], R[1][2], 0, R[2][0], R[2][1], R[2][2], 0, 0, 0, 0, 1));
+  holder.scale.setScalar(1.7 / meta.height);
+  const mesh = new SplatMesh({ url: `/splats/${name}.ply`, onProgress: (e) => {
+    $("vstatus").textContent = e.total ? `Loading ${name}… ${Math.round(100 * e.loaded / e.total)}%` : `Loading ${name}… ${(e.loaded / 1e6).toFixed(0)} MB`; } });
+  mesh.position.copy(new THREE.Vector3(...meta.center)).negate();
+  holder.add(mesh);
+  await mesh.initialized;
+  if (three.current) { scene.remove(three.current.holder); three.current.mesh.dispose(); }
+  three.current = { holder, mesh };
+  scene.add(holder);
+  controls.target.set(0, 0, 0); camera.position.set(0, 0.1, 4.2); controls.update();
+  $("vstatus").textContent = `${name} · ${meta.splats.toLocaleString()} splats · drag to orbit`;
+}
+$("vclose").onclick = () => $("viewer").classList.remove("open");
+</script>
+</body>
+</html>

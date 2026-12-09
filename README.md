@@ -60,6 +60,16 @@ uv run pipeline/sync.py theo --watch        # the Modal job runs on its own; syn
 cd viewer && pnpm dev                       # / to orbit splats, /runs.html for progress
 ```
 
+Or do it all from a web page: a webcam shot, an uploaded photo, or a prompt in, live progress from Modal, and the
+splat in 3D at the end.
+
+```bash
+uv run pipeline/server.py                   # http://localhost:8765  (--no-deploy if the Modal apps are current)
+```
+
+From a webcam shot or a headshot, an edit model draws the person full body first; you check that image before
+any GPU time is spent. Runs land in `out/<name>/` like any other, and the Modal job keeps going if you stop the server.
+
 Other options:
 
 ```bash
@@ -98,6 +108,7 @@ Drag the `.ply` into [SuperSplat](https://superspl.at/editor) to delete leftover
 ```
 pipeline/
   make.py          front image, crops, starts the Modal job
+  server.py        local web page: webcam/upload/prompt in, live Modal progress, 3D view (web/index.html)
   sync.py          pulls progress and results
   images.py        image backends: Vercel AI Gateway, fal
   modal_orbit.py   HumanOrbit on Modal (orbit + cameras)
