@@ -80,16 +80,17 @@ def run_info(d: Path) -> dict:
 
 # --- background work --------------------------------------------------------------------------------------------
 
-def make_front_job(name: str, source: str, prompt: str, image: Path | None):
+def make_front_job(name: str, source: str, prompt: str, image: Path | None, framing: str = "body"):
     try:
         if source == "full":
             set_status(name, "front", "Using your photo as the front image")
             make.make_front(name, front=image)
         else:
-            what = "Drawing them full body from your photo" if source == "ref" else "Generating the front image"
+            what = ("Generating the front image" if source == "prompt" else
+                    "Redrawing your photo as a studio portrait" if framing == "head" else
+                    "Drawing them full body from your photo")
             set_status(name, "front", f"{what} (about a minute)")
-            person = prompt or ("Full-body photo of this person" if image else "")
-            make.make_front(name, prompt=person, ref=image if source == "ref" else None)
+            make.make_front(name, prompt=prompt or None, ref=image if source == "ref" else None, framing=framing)
         set_status(name, "review", "Check the front image, then start the splat", state="review")
     except Exception as e:
         traceback.print_exc()
@@ -202,6 +203,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, {"error": "bad json"})
         if p == "/api/runs":
             source = body.get("source")  # ref | full | prompt
+            framing = "head" if body.get("framing") == "head" else "body"
             prompt = (body.get("prompt") or "").strip()
             if source not in ("ref", "full", "prompt"):
                 return self.send(400, {"error": "source must be ref, full or prompt"})
@@ -217,9 +219,23 @@ class Handler(BaseHTTPRequestHandler):
                 head, data = body["image"].split(",", 1)
                 image = out / ("upload.png" if "png" in head else "upload.jpg")
                 image.write_bytes(base64.b64decode(data))
+            (out / "request.json").write_text(json.dumps({"source": source, "prompt": prompt, "framing": framing,
+                                                          "image": image.name if image else None}))
             set_status(name, "front", "Queued")
-            threading.Thread(target=make_front_job, args=(name, source, prompt, image), daemon=True).start()
+            threading.Thread(target=make_front_job, args=(name, source, prompt, image, framing), daemon=True).start()
             return self.send(200, {"name": name})
+        m = re.fullmatch(r"/api/runs/([\w-]+)/front", p)
+        if m:  # make the front image again, from the same request
+            out = OUT / m[1]
+            try:
+                req = json.loads((out / "request.json").read_text())
+            except Exception:
+                return self.send(400, {"error": "this run wasn't started here"})
+            set_status(m[1], "front", "Queued")
+            image = out / req["image"] if req["image"] else None
+            threading.Thread(target=make_front_job, args=(m[1], req["source"], req["prompt"], image,
+                                                          req.get("framing", "body")), daemon=True).start()
+            return self.send(200, {"name": m[1]})
         m = re.fullmatch(r"/api/runs/([\w-]+)/start", p)
         if m:
             name = m[1]
@@ -233,7 +249,11 @@ class Handler(BaseHTTPRequestHandler):
                 if tl.exists():
                     t = json.loads(tl.read_text())
                     tl.write_text(json.dumps({k: v for k, v in t.items() if k in ("front", "review")}))
-            threading.Thread(target=start_job, args=(name, bool(body.get("single")), self.skip_deploy),
+            try:  # a headshot is a single orbit: there is no full body to merge it into
+                head = json.loads((OUT / name / "request.json").read_text()).get("framing") == "head"
+            except Exception:
+                head = False
+            threading.Thread(target=start_job, args=(name, head or bool(body.get("single")), self.skip_deploy),
                              daemon=True).start()
             return self.send(200, {"name": name})
         self.send(404, {"error": "not found"})

@@ -67,7 +67,8 @@ def tile_spec(name: str, front: Path, out: Path, collar: int | None = None) -> d
 
 
 def make_front(name: str, prompt: str | None = None, pose: str | None = None, front: Path | None = None,
-               ref: Path | None = None, backend: str | None = None, model: str | None = None) -> Path:
+               ref: Path | None = None, backend: str | None = None, model: str | None = None,
+               framing: str = "body") -> Path:
     """out/<name>/front.png: copied from `front`, or generated (from `prompt`, or drawn from the `ref` photo)."""
     out = ROOT / "out" / name
     out.mkdir(parents=True, exist_ok=True)
@@ -76,11 +77,12 @@ def make_front(name: str, prompt: str | None = None, pose: str | None = None, fr
         Image.open(front).convert("RGB").save(dest)
         return dest
     tmp = out / "front.download"
-    used = images.generate(images.prompt_for(prompt or "Full-body photo of this person", pose), tmp, backend, model,
-                           ref)
+    default = "Portrait photo of this person" if framing == "head" else "Full-body photo of this person"
+    used = images.generate(images.prompt_for(prompt or default, pose, framing), tmp, backend, model, ref, framing)
     Image.open(io.BytesIO(tmp.read_bytes())).convert("RGB").save(dest)
     tmp.unlink()
-    (out / "prompt.json").write_text(json.dumps({"prompt": prompt, "pose": pose, "model": used}, indent=1))
+    (out / "prompt.json").write_text(json.dumps({"prompt": prompt, "pose": pose, "framing": framing, "model": used},
+                                                indent=1))
     return dest
 
 
@@ -132,6 +134,8 @@ def main():
     p.add_argument("--model", help="image model id for that backend (default: GPT Image 2.6 Flare)")
     p.add_argument("--images-only", action="store_true", help="stop after the front image")
     p.add_argument("--single", action="store_true", help="one full-body orbit only, no head close-up")
+    p.add_argument("--headshot", action="store_true", help="head and shoulders only: one orbit of a portrait "
+                                                             "(implies --single)")
     p.add_argument("--collar", type=int, help="photo row where the head close-up hands over to the full body "
                                               "(default: estimated, 15%% of the way down the person)")
     p.add_argument("--area", type=int, default=921600,
@@ -146,13 +150,13 @@ def main():
     if a.front or not front.exists():
         if not (a.prompt or a.ref or a.front):
             p.error(f"give a prompt, --ref or --front (no {front} yet)")
-        make_front(a.name, a.prompt, a.pose, a.front, a.ref, a.backend, a.model)
+        make_front(a.name, a.prompt, a.pose, a.front, a.ref, a.backend, a.model, "head" if a.headshot else "body")
     if a.images_only:
         print(f"Check {front}, then: uv run pipeline/make.py {a.name}")
         return
     if not a.no_deploy:
         deploy()
-    call = start(a.name, a.single, a.collar, a.area, a.sh_degree)
+    call = start(a.name, a.single or a.headshot, a.collar, a.area, a.sh_degree)
     print(f"started {a.name} on Modal ({call}). It runs without this computer.\n"
           f"  uv run pipeline/sync.py {a.name} --watch")
 

@@ -78,6 +78,7 @@ uv run pipeline/make.py alex "..." --backend fal              # pick the image b
 uv run pipeline/make.py alex "..." --model bfl/flux-2-pro     # any image model the backend serves
 uv run pipeline/make.py alex "..." --pose "he stands with his hands in his pockets"
 uv run pipeline/make.py alex --single                         # one orbit, no head close-up: faster, softer face
+uv run pipeline/make.py alex --ref me.jpg --headshot           # head and shoulders only: one orbit of a portrait
 uv run pipeline/make.py alex --collar 300                     # where the head hands over to the body (photo row)
 ```
 

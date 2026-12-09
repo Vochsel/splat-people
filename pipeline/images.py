@@ -21,7 +21,7 @@ DEFAULT_MODEL = {"gateway": "openai/gpt-image-2.6-flare", "fal": "openai/gpt-ima
 REF_MODEL = {"gateway": "google/gemini-3-pro-image", "fal": "openai/gpt-image-2.6/flare/edit"}
 REF_PROMPT = ("The same person as in the reference photo, exactly: same face, eyes, nose, smile lines, hair, beard, "
               "skin tone and build. Keep their identity; only the framing, pose, clothes and setting change")
-SIZE = (1088, 1920)  # portrait, full body. HumanOrbit rescales to 720p frames anyway
+SIZES = {"body": ((1088, 1920), "9:16"), "head": ((1088, 1360), "4:5")}  # HumanOrbit rescales to 720p anyway
 
 # What makes a good input for HumanOrbit: whole body in frame, feet visible, a neutral pose it can hold through
 # the orbit, a plain backdrop it can cut out cleanly, and even light (it was trained on rendered scans).
@@ -32,10 +32,20 @@ STYLE = (
     "even diffuse lighting, no hard shadows, sharp focus, photorealistic, 85mm lens."
 )
 A_POSE = "the person stands in a relaxed A-pose, arms slightly away from the body"
+# head and shoulders only: one orbit of the face, no full body (faster, and the face gets the whole frame)
+HEAD_STYLE = (
+    "Head-and-shoulders studio portrait, framed from the top of the chest up with a little space above the head, "
+    "facing the camera. Calm neutral expression, mouth closed, eyes open and relaxed, looking straight into the "
+    "lens. Plain seamless light-grey backdrop, soft even diffuse lighting, no hard shadows, sharp focus, "
+    "photorealistic, 85mm lens."
+)
 
 
-def prompt_for(person: str, pose: str | None = None) -> str:
-    """`person` describes who; `pose` optionally replaces the A-pose (e.g. 'he stands with hands in his pockets')."""
+def prompt_for(person: str, pose: str | None = None, framing: str = "body") -> str:
+    """`person` describes who; `pose` optionally replaces the A-pose (e.g. 'he stands with hands in his pockets').
+    framing="head": a head-and-shoulders portrait instead of the full body."""
+    if framing == "head":
+        return f"{person}. {HEAD_STYLE}"
     return f"{person}. {STYLE.replace(A_POSE, pose) if pose else STYLE}"
 
 
@@ -47,33 +57,42 @@ def default_backend() -> str:
 
 
 def generate(prompt: str, dest: Path, backend: str | None = None, model: str | None = None,
-             ref: Path | None = None) -> str:
+             ref: Path | None = None, framing: str = "body") -> str:
     """Generate one image into dest (PNG). With `ref`, an edit model draws the person in that photo.
     Returns a short description of what was used."""
-    if ref and not backend:  # fal's GPT Image edit holds a likeness best; prefer it when both keys are set
-        backend = "fal" if os.environ.get("FAL_KEY") else None
+    if ref and not backend and os.environ.get("FAL_KEY"):
+        # fal's GPT Image edit holds a likeness best: prefer it when both keys are set, but fall back to the
+        # gateway if fal refuses (out of credit, bad key)
+        try:
+            return generate(prompt, dest, "fal", model, ref, framing)
+        except Exception as e:
+            if not os.environ.get("AI_GATEWAY_API_KEY"):
+                raise
+            print(f"  fal failed ({str(e)[:120]}), trying the gateway")
+            backend, model = "gateway", None
     backend = backend or default_backend()
     model = model or (REF_MODEL if ref else DEFAULT_MODEL)[backend]
     print(f"[{backend}] {model}" + (f"  (reference: {ref})" if ref else ""))
     if ref:
         prompt = f"{REF_PROMPT}. {prompt}"
-        data = _gateway_ref(prompt, model, ref) if backend == "gateway" else _fal(prompt, model, ref)
+        data = _gateway_ref(prompt, model, ref, framing) if backend == "gateway" else _fal(prompt, model, ref, framing)
     else:
-        data = (_gateway if backend == "gateway" else _fal)(prompt, model)
+        data = _gateway(prompt, model, framing) if backend == "gateway" else _fal(prompt, model, None, framing)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(data)
     print(f"  -> {dest}")
     return f"{backend}:{model}"
 
 
-def _gateway(prompt: str, model: str) -> bytes:
+def _gateway(prompt: str, model: str, framing: str = "body") -> bytes:
+    (w, h), aspect = SIZES[framing]
     headers = {"Authorization": f"Bearer {os.environ['AI_GATEWAY_API_KEY']}"}
     with httpx.Client(base_url=GATEWAY, headers=headers, timeout=600) as c:
         kind = next((m.get("type") for m in c.get("/models").json()["data"] if m["id"] == model), None)
         if kind is None:
             raise SystemExit(f"{model} is not in the gateway's model list ({GATEWAY}/models)")
         if kind == "image":  # image-only models: OpenAI-compatible images endpoint
-            body = {"model": model, "prompt": prompt, "n": 1, "size": f"{SIZE[0]}x{SIZE[1]}"}
+            body = {"model": model, "prompt": prompt, "n": 1, "size": f"{w}x{h}"}
             r = c.post("/images/generations", json=body)
             if r.status_code == 400 and "size" in r.text:  # not every model takes arbitrary sizes
                 r = c.post("/images/generations", json={**body, "size": "1024x1536"})
@@ -83,33 +102,35 @@ def _gateway(prompt: str, model: str) -> bytes:
         # multimodal LLMs (Gemini image models): chat completions, image comes back in message.images
         r = c.post("/chat/completions", json={
             "model": model, "modalities": ["text", "image"],
-            "messages": [{"role": "user", "content": f"Generate a 9:16 portrait image. {prompt}"}]})
+            "messages": [{"role": "user", "content": f"Generate a {aspect} portrait image. {prompt}"}]})
         r.raise_for_status()
         url = r.json()["choices"][0]["message"]["images"][0]["image_url"]["url"]
         return base64.b64decode(url.split(",", 1)[1]) if url.startswith("data:") else _download(url)
 
 
-def _gateway_ref(prompt: str, model: str, ref: Path) -> bytes:
+def _gateway_ref(prompt: str, model: str, ref: Path, framing: str = "body") -> bytes:
+    aspect = SIZES[framing][1]
     headers = {"Authorization": f"Bearer {os.environ['AI_GATEWAY_API_KEY']}"}
     mime = "image/png" if ref.suffix.lower() == ".png" else "image/jpeg"
     image = f"data:{mime};base64,{base64.b64encode(ref.read_bytes()).decode()}"
     with httpx.Client(base_url=GATEWAY, headers=headers, timeout=600) as c:
         r = c.post("/chat/completions", json={"model": model, "modalities": ["text", "image"], "messages": [{
             "role": "user", "content": [{"type": "image_url", "image_url": {"url": image}},
-                                        {"type": "text", "text": f"Generate a 9:16 portrait image. {prompt}"}]}]})
+                                        {"type": "text", "text": f"Generate a {aspect} portrait image. {prompt}"}]}]})
         r.raise_for_status()
         url = r.json()["choices"][0]["message"]["images"][0]["image_url"]["url"]
         return base64.b64decode(url.split(",", 1)[1]) if url.startswith("data:") else _download(url)
 
 
-def _fal(prompt: str, model: str, ref: Path | None = None) -> bytes:
+def _fal(prompt: str, model: str, ref: Path | None = None, framing: str = "body") -> bytes:
+    w, h = SIZES[framing][0]
     import fal_client
 
     args = {"prompt": prompt}
     if ref:
         args["image_urls"] = [fal_client.upload_file(str(ref))]
     if "gpt-image" in model:
-        args |= {"image_size": {"width": SIZE[0], "height": SIZE[1]}, "quality": "high", "output_format": "png"}
+        args |= {"image_size": {"width": w, "height": h}, "quality": "high", "output_format": "png"}
     r = fal_client.subscribe(model, arguments=args)
     return _download(r["images"][0]["url"])
 

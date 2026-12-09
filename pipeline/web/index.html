@@ -88,12 +88,13 @@
       </div>
       <div>
         <div class="field"><label for="name">Name</label><input type="text" id="name" placeholder="ben" /></div>
+        <div class="field"><label>Framing</label><div class="tabs" id="framing" style="margin:0"><button data-f="body" class="on">Full body</button><button data-f="head">Head &amp; shoulders</button></div></div>
         <div class="field">
           <label for="prompt" id="promptLabel">What they're wearing (optional)</label>
           <textarea id="prompt" placeholder="navy overshirt, white tee, dark jeans, white sneakers"></textarea>
           <div class="hint" id="promptHint">An image model draws them full body, standing in an A-pose on a plain backdrop. That's what the orbit model wants.</div>
         </div>
-        <div class="check" id="fullRow" hidden><input type="checkbox" id="full" /><label for="full" style="margin:0">This is already a full-body photo (feet in frame, plain backdrop): use it as is</label></div>
+        <div class="check" id="fullRow" hidden><input type="checkbox" id="full" /><label for="full" id="fullLabel" style="margin:0">This is already a full-body photo (feet in frame, plain backdrop): use it as is</label></div>
         <div class="err" id="err"></div>
         <button class="go" id="create" disabled>Make the front image</button>
       </div>
@@ -107,7 +108,7 @@
 
 <script type="module">
 const $ = (id) => document.getElementById(id);
-let src = "webcam", image = null, stream = null;
+let src = "webcam", image = null, stream = null, framing = "body";
 
 // --- the new-run form -------------------------------------------------------------------------------------------
 async function camera(on) {
@@ -120,7 +121,7 @@ async function camera(on) {
 
 function setSource(s) {
   src = s; image = null;
-  document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.src === s));
+  document.querySelectorAll(".tabs button[data-src]").forEach((b) => b.classList.toggle("on", b.dataset.src === s));
   $("preview").hidden = true; $("retake").hidden = true; $("snap").hidden = s !== "webcam";
   $("camBar").hidden = s === "prompt";
   $("fullRow").hidden = s !== "upload";
@@ -136,7 +137,18 @@ function update() {
   const ok = src === "prompt" ? $("prompt").value.trim() : image;
   $("create").disabled = !ok;
   $("prompt").disabled = src === "upload" && $("full").checked;
+  const head = framing === "head";
+  $("promptHint").textContent = src === "prompt" ? (head ? "Made as a head-and-shoulders studio portrait: one orbit of the face." : "Made as a full-body studio photo in an A-pose: what the orbit model wants.")
+    : head ? "An image model redraws your photo as a studio portrait on a plain backdrop. One orbit of the face: faster and cheaper than full body."
+    : "An image model draws them full body, standing in an A-pose on a plain backdrop. That's what the orbit model wants.";
+  $("fullLabel").textContent = head ? "This is already a studio headshot (plain backdrop): use it as is"
+    : "This is already a full-body photo (feet in frame, plain backdrop): use it as is";
 }
+document.querySelectorAll("#framing button").forEach((b) => (b.onclick = () => {
+  framing = b.dataset.f;
+  document.querySelectorAll("#framing button").forEach((x) => x.classList.toggle("on", x === b));
+  update();
+}));
 
 $("snap").onclick = () => {
   const v = $("cam"), c = document.createElement("canvas");
@@ -155,14 +167,15 @@ $("file").onchange = () => {
   r.readAsDataURL(f);
 };
 $("prompt").oninput = update; $("full").onchange = update;
-document.querySelectorAll(".tabs button").forEach((b) => (b.onclick = () => setSource(b.dataset.src)));
+document.querySelectorAll(".tabs button[data-src]").forEach((b) => (b.onclick = () => setSource(b.dataset.src)));
 
 $("create").onclick = async () => {
   $("err").textContent = ""; $("create").disabled = true;
   const outfit = $("prompt").value.trim();
   const source = src === "prompt" ? "prompt" : src === "upload" && $("full").checked ? "full" : "ref";
-  const prompt = source === "prompt" ? outfit : outfit ? `Full-body photo of this person, wearing ${outfit}` : "";
-  const r = await fetch("/api/runs", { method: "POST", body: JSON.stringify({ name: $("name").value || "person", source, prompt, image }) });
+  const kind = framing === "head" ? "Portrait photo" : "Full-body photo";
+  const prompt = source === "prompt" ? outfit : outfit ? `${kind} of this person, wearing ${outfit}` : "";
+  const r = await fetch("/api/runs", { method: "POST", body: JSON.stringify({ name: $("name").value || "person", source, prompt, image, framing }) });
   const j = await r.json();
   if (!r.ok) { $("err").textContent = j.error; $("create").disabled = false; return; }
   setSource(src); $("name").value = ""; poll();
@@ -212,7 +225,7 @@ function render(run, pos, root) {
   if (f["upload.jpg"] || f["upload.png"]) want.push(["upload." + (f["upload.png"] ? "png" : "jpg"), "Your photo"]);
   want.push(["front.png", "Front image"]);
   if (f["tile_head.png"]) want.push(["tile_head.png", "Head close-up"]);
-  if (f["run.json"]) want.push(["orbit.mp4", "Full-body orbit"]);
+  if (f["run.json"]) want.push(["orbit.mp4", f["tile_head.png"] ? "Full-body orbit" : "Orbit"]);
   const grid = el.querySelector(".grid");
   while (grid.children.length > want.length) grid.lastChild.remove();
   want.forEach(([file, label], i) => {
@@ -244,6 +257,11 @@ function render(run, pos, root) {
       };
       actions.append(go, single);
       if (state === "review") actions.append(Object.assign(document.createElement("span"), { className: "hint", textContent: "Modal: about a dollar or two of GPU" }));
+    }
+    if (state === "error" && st.step === "front" && f["request.json"] || state === "review") {
+      const again = Object.assign(document.createElement("button"), { textContent: state === "review" ? "New front image" : "Try the front image again" });
+      again.onclick = async () => { again.disabled = true; await fetch(`/api/runs/${run.name}/front`, { method: "POST" }); poll(); };
+      if (state !== "review" || f["request.json"]) actions.append(again);
     }
     if (run.splat) {
       const v = Object.assign(document.createElement("button"), { className: "go", textContent: "Open in 3D" });
