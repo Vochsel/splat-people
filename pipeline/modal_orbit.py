@@ -308,7 +308,7 @@ def video22(names: list, lora: str = "orbit", subject: str = "person", area: int
     vol.commit()
 
 
-@app.function(image=image, volumes={"/models": models, "/vol": vol}, gpu="L40S", timeout=3600)
+@app.function(image=image, volumes={"/models": models, "/vol": vol}, gpu="A100-80GB", timeout=3600)  # VGGT tracking on 81 frames needs >48 GB
 def finish22(names: list):
     """HumanOrbit's SAM 2 masks and VGGT + bundle-adjusted cameras on the Wan 2.2 frames -> /vol/_humanorbit/<name>."""
     import shutil
@@ -335,18 +335,124 @@ def finish22(names: list):
 
 @app.function(image=image, volumes={"/vol": vol}, timeout=3 * 3600)
 def orbit22(names: list, lora: str = "orbit", subject: str = "person", area: int = 921600, fast: bool = True):
-    """The whole Wan 2.2 orbit: prep (CPU) -> video (A100) -> masks + cameras (L40S). Same outputs as `orbit`."""
+    """The whole Wan 2.2 orbit: prep (CPU) -> video (A100) -> masks + cameras (A100). Same outputs as `orbit`."""
     prep22.remote(names)
     video22.remote(names, lora, subject, area, fast=fast)
     finish22.remote(names)
 
 
 @app.local_entrypoint()
-def test22(names: str, lora: str = "orbit", subject: str = "person", area: int = 921600, video_only: bool = False):
+def test22(names: str, lora: str = "orbit", subject: str = "person", area: int = 921600, video_only: bool = False,
+           fast: bool = True, skip_prep: bool = False):
     """Wan 2.2 orbit (+ cameras) for images already uploaded to /_humanorbit_in/."""
     ns = names.split(",")
     if video_only:
-        prep22.remote(ns)
-        video22.remote(ns, lora, subject, area)
+        if not skip_prep:
+            prep22.remote(ns)
+        video22.remote(ns, lora, subject, area, fast=fast)
     else:
-        orbit22.remote(ns, lora, subject, area)
+        orbit22.remote(ns, lora, subject, area, fast)
+
+
+@app.local_entrypoint()
+def cams22(names: str):
+    """Only the masks + cameras step, for Wan 2.2 frames already in /_orbit22/."""
+    finish22.remote(names.split(","))
+
+
+# --- HD experiment: an orbit pinned to extra views at set frames --------------------------------------------
+
+KEYED_GEN = r'''
+import json, os, sys
+import numpy as np, imageio, torch
+from PIL import Image
+from wan_utils import load_model_lightx2v, load_image
+from diffsynth import save_video
+import diffsynth.pipelines.wan_video_new_lightx2v as W
+
+cfg = json.load(open("/tmp/keyed.json"))
+KEYS = {int(k): Image.open(p).convert("RGB") for k, p in cfg["keys"].items()}
+
+def process(self, pipe, input_image, end_image, num_frames, height, width, tiled, tile_size, tile_stride):
+    """HumanOrbit's image conditioning, with more pinned frames: the first frame as usual, plus each keyframe
+    written into the conditioning video and unmasked at its frame (the same mechanism as Wan's end frame)."""
+    if input_image is None:
+        return {}
+    pipe.load_models_to_device(self.onload_model_names)
+    image = pipe.preprocess_image(input_image.resize((width, height))).to(pipe.device)
+    clip_context = pipe.image_encoder.encode_image([image])
+    msk = torch.zeros(1, num_frames, height // 8, width // 8, device=pipe.device)
+    msk[:, 0] = 1
+    vae_input = torch.zeros(3, num_frames, height, width, device=image.device, dtype=image.dtype)
+    vae_input[:, 0] = image[0]
+    for f, k in KEYS.items():
+        vae_input[:, f] = pipe.preprocess_image(k.resize((width, height))).to(pipe.device)[0]
+        msk[:, f] = 1
+    msk = torch.concat([torch.repeat_interleave(msk[:, 0:1], repeats=4, dim=1), msk[:, 1:]], dim=1)
+    msk = msk.view(1, msk.shape[1] // 4, 4, height // 8, width // 8).transpose(1, 2)[0]
+    y = pipe.vae.encode([vae_input.to(dtype=pipe.torch_dtype, device=pipe.device)], device=pipe.device,
+                        tiled=tiled, tile_size=tile_size, tile_stride=tile_stride)[0]
+    y = torch.concat([msk, y.to(dtype=pipe.torch_dtype, device=pipe.device)]).unsqueeze(0)
+    return {"clip_feature": clip_context.to(dtype=pipe.torch_dtype, device=pipe.device),
+            "y": y.to(dtype=pipe.torch_dtype, device=pipe.device)}
+
+W.WanVideoUnit_ImageEmbedder.process = process
+pipe = load_model_lightx2v(model_path=cfg["model"], lightx2v_path=cfg["lightx2v"], lora_path=cfg["lora"], alpha_lightx2v=1)
+d = cfg["out"]
+image = load_image(os.path.join(d, "preprocessed_image.jpg"))
+w, h = image.size
+out_h, out_w = round(np.sqrt(cfg["area"] * h / w)), round(np.sqrt(cfg["area"] * w / h))
+video = pipe(
+    prompt="The camera performs an 0rb4it 360 degree orbit around the person while they remain in the same pose.",
+    negative_prompt="色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走",
+    input_image=image, seed=0, tiled=True, width=out_w, height=out_h, num_frames=81,
+    num_inference_steps=4, cfg_scale=1.0)
+os.makedirs(os.path.join(d, "images_original"), exist_ok=True)
+os.makedirs(os.path.join(d, "images_png"), exist_ok=True)
+for i, fr in enumerate(video):
+    fr = np.array(fr)
+    imageio.imwrite(os.path.join(d, "images_original", f"{i:03d}.jpg"), fr, quality=98)
+    imageio.imwrite(os.path.join(d, "images_png", f"{i:03d}.png"), fr)
+save_video(video, os.path.join(d, "results_original.mp4"), fps=16, quality=9)
+print(f"keyed orbit: {len(video)} frames at {out_w}x{out_h}, keys at {sorted(KEYS)}")
+'''
+
+
+@app.function(image=image, volumes={"/models": models, "/vol": vol}, gpu="A100-80GB", timeout=3 * 3600)
+def orbit_keyed(name: str, src: str, keys: str, area: int = 921600):
+    """Re-run /_humanorbit/<src>'s orbit (same input image, same 4-step settings) with /vol/_hd/<keys>/<frame>.png
+    pinned at those frames, then SAM 2 masks + VGGT cameras -> /vol/_humanorbit/<name>."""
+    import json
+    import shutil
+    import subprocess
+
+    vol.reload()
+    out = Path("/tmp/ho_out")
+    shutil.rmtree(out, ignore_errors=True)
+    d = out / name / "orbit"
+    d.mkdir(parents=True)
+    for f in ("original_image.jpg", "preprocessed_image.jpg"):
+        shutil.copy(f"/vol/_humanorbit/{src}/orbit/{f}", d / f)
+    kd = Path("/vol/_hd") / keys
+    keyfiles = {p.stem: str(p) for p in sorted(kd.glob("[0-9][0-9][0-9].png"))}
+    lora = next(Path(CK).rglob("orbit_lora_81.safetensors"))
+    Path("/tmp/keyed.json").write_text(json.dumps({
+        "keys": keyfiles, "model": WAN, "lora": str(lora), "area": area, "out": str(d),
+        "lightx2v": f"{CK}/Wan21_I2V_14B_lightx2v_cfg_step_distill_lora_rank64.safetensors"}))
+    ds = f"{REPO}/DiffSynth-Studio"
+    Path(ds, "keyed_gen.py").write_text(KEYED_GEN)
+    subprocess.run(["python", "keyed_gen.py"], cwd=ds, check=True)
+    subprocess.run(["python", "-c", "import argparse, image_utils; image_utils.postprocess(argparse.Namespace("
+                    f"output_dir='{out}', sam2_path='{CK}/sam2.1_hiera_tiny.pt'))"], cwd=ds, check=True)
+    subprocess.run(["python", "run_vggt_colmap_ba_uniform.py", "--input_dir", str(out), "--shared_camera"],
+                   cwd=f"{REPO}/vggt", check=True)
+    dest = Path("/vol/_humanorbit") / name
+    shutil.rmtree(dest, ignore_errors=True)
+    shutil.copytree(out / name, dest)
+    vol.commit()
+
+
+@app.local_entrypoint()
+def keyed_test(name: str = "ben-keyed", src: str = "ben-body", keys: str = "ben-keys"):
+    orbit_keyed.remote(name, src, keys)
+    print("orbit + cameras done:", name)

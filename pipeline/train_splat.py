@@ -66,6 +66,16 @@ def args_():
                    help="after the normal training, a detail pass spends this share of its steps on scene/anchor "
                         "(the original front image at full resolution, on the first frame's camera), with depth "
                         "locked to the surface the orbit frames produced; 0 = off")
+    p.add_argument("--hd", help="dir of extra high-res views registered onto orbit frames (register_hd.py): "
+                   "<view>.png RGBA + <view>.json {frame, frame_to_view}. A detail pass after the normal training "
+                   "uses their high frequencies only, where they agree with the splat (SplatSuRe-style split loss)")
+    p.add_argument("--hd-share", type=float, default=0.3, help="share of detail-pass steps on the hd views; 0 = "
+                   "the same extra steps on the orbit frames only (the control), plus the comparison renders")
+    p.add_argument("--hd-sigma", type=float, default=1.5, help="orbit-frame px: frequencies below this blur are "
+                   "left to the orbit frames; the hd views only teach what is finer")
+    p.add_argument("--hd-weight", type=float, default=2.0, help="weight of the high-frequency L1 on hd steps")
+    p.add_argument("--hd-agree", type=float, default=0.08, help="max low-pass colour difference (0-1) for an hd "
+                   "pixel to count as agreeing with the splat")
     p.add_argument("--robust", type=float, default=0.0,
                    help="ghost removal: train a quick first splat, then ignore this percentage of person pixels "
                         "that disagree with it most (a limb the video drew somewhere else in a few frames), "
@@ -201,6 +211,35 @@ def main():
         ys, xs = torch.where((im[..., 3] > 127).any(1))[0], torch.where((im[..., 3] > 127).any(0))[0]
         anchor["box"] = (ys[0].item(), ys[-1].item() + 1, xs[0].item(), xs[-1].item() + 1)
         print(f"anchor: {anchor['W']}x{anchor['H']} on the camera of {meta['frame']}, {100 * a.anchor:.0f}% of steps")
+
+    # hd views: extra high-res images (other angles) on the cameras of the orbit frames they match
+    hd = []
+    if a.hd:
+        for jp in sorted(Path(a.hd).glob("*.json")):
+            meta = json.loads(jp.read_text())
+            if meta["frame"] not in parser.image_names:
+                print(f"hd: {jp.stem} matched {meta['frame']}, which the camera solve dropped; skipped")
+                continue
+            im = torch.from_numpy(imageio.imread(jp.with_suffix(".png"))).to(dev)
+            cands = []
+            # the mirror-image angle too (a 3/4 view from the left and from the right have the same outline)
+            mir = {"frame": f"{(81 - int(meta['frame'][:3])) % 81:03d}.jpg", "frame_to_view": meta["frame_to_view"]}
+            for c in [meta] + meta.get("candidates", []) + [mir]:
+                if c["frame"] not in parser.image_names:
+                    continue
+                ic = parser.image_names.index(c["frame"])
+                Ac = np.array(c["frame_to_view"] + [[0, 0, 1]], dtype=np.float64)
+                Kc = Ac @ Ks[ic].double().cpu().numpy()
+                Kc[0, 1] = Kc[1, 0] = 0.0
+                cands.append((c["frame"], torch.from_numpy(Kc).float().to(dev)[None], w2c[ic:ic + 1].clone()))
+            i0 = parser.image_names.index(meta["frame"])
+            Av = np.array(meta["frame_to_view"] + [[0, 0, 1]], dtype=np.float64)
+            v = dict(name=jp.stem, img=im, K=cands[0][1], w2c=cands[0][2], cands=cands,
+                     W=im.shape[1], H=im.shape[0], pos=c2w[i0, :3, 3], k=float(np.linalg.norm(Av[:2, 0])))
+            ys, xs = torch.where((im[..., 3] > 127).any(1))[0], torch.where((im[..., 3] > 127).any(0))[0]
+            v["box"] = (ys[0].item(), ys[-1].item() + 1, xs[0].item(), xs[-1].item() + 1)
+            hd.append(v)
+            print(f"hd: {jp.stem} {v['W']}x{v['H']} on the camera of {meta['frame']}, {v['k']:.2f} view px per frame px")
 
     # proxy silhouette check: a limb the video drew well outside the proxy silhouette, or a hole well inside it,
     # contradicts the cameras; those regions give no training signal (frizz and cloth within the band stay)
@@ -524,6 +563,191 @@ def main():
             if step % 2000 == 0:
                 print(f"[{tag}] step {step} GS {len(splats['means']):,} {time.time() - t0:.0f}s", flush=True)
 
+    def refine_pose(v, K0, w2c0, iters=300, s=4):
+        """Camera of a generated view: a rotation, translation and focal tweak on the matched frame's camera,
+        fitted (splat frozen) on the silhouette and the low-passed colours at 1/s resolution, coarse to fine."""
+        Ws, Hs = v["W"] // s, v["H"] // s
+        g = v["img"].float() / 255
+        g = F.interpolate(g.permute(2, 0, 1)[None], (Hs, Ws), mode="area")
+        tm, tg = g[:, 3:4], g[:, :3] * g[:, 3:4] + (1 - g[:, 3:4])
+        rv = torch.zeros(3, device=dev, requires_grad=True)
+        tv = torch.zeros(3, device=dev, requires_grad=True)
+        lf = torch.zeros(1, device=dev, requires_grad=True)
+        opt = torch.optim.Adam([{"params": [rv], "lr": 2e-3}, {"params": [tv], "lr": 2e-3 * scene_scale},
+                                {"params": [lf], "lr": 3e-3}])
+        sp = {k: x.detach() for k, x in splats.items()}
+        colors = torch.cat([sp["sh0"], sp["shN"]], 1)
+        Kd = K0.clone()
+        Kd[:, :2] /= s
+        fmask = torch.zeros(1, 3, 3, device=dev)
+        fmask[0, 0, 0] = fmask[0, 1, 1] = 1.0
+        loss_v = None
+        for it in range(iters):
+            sig = 6.0 * (1 - it / iters) + 1.0
+            z = torch.zeros((), device=dev)
+            sk = torch.stack([torch.stack([z, -rv[2], rv[1]]), torch.stack([rv[2], z, -rv[0]]),
+                              torch.stack([-rv[1], rv[0], z])])
+            D = torch.cat([torch.cat([torch.linalg.matrix_exp(sk), tv[:, None]], 1),
+                           torch.tensor([[0.0, 0, 0, 1]], device=dev)], 0)
+            vm = D[None] @ w2c0
+            K = Kd + (torch.exp(lf) - 1) * Kd * fmask  # focal only: fx, fy scale, principal point stays
+            rc, ra, _ = rasterization(means=sp["means"], quats=sp["quats"], scales=torch.exp(sp["scales"]),
+                                      opacities=torch.sigmoid(sp["opacities"]), colors=colors, viewmats=vm, Ks=K,
+                                      width=Ws, height=Hs, sh_degree=0, packed=False, rasterize_mode="classic")
+            ra_, rw = ra.permute(0, 3, 1, 2), (rc + (1 - ra)).permute(0, 3, 1, 2)
+            loss = (blur(ra_, sig) - blur(tm, sig)).abs().mean() + 0.5 * (blur(rw, sig) - blur(tg, sig)).abs().mean()
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            loss_v = loss.item()
+        with torch.no_grad():
+            K = K0.clone()
+            K[:, 0, 0] *= torch.exp(lf)
+            K[:, 1, 1] *= torch.exp(lf)
+        return loss_v, K, vm.detach()
+
+    @torch.no_grad()
+    def flow_hd(rc, ra, rgb, alpha, k):
+        """Smoothed flow (view px) from the render at a view's camera to the view; as flow_to_frame."""
+        Hv, Wv = rc.shape[:2]
+        grey = 0.5
+        r = (rc + grey * (1 - ra)).clamp(0, 1).permute(2, 0, 1)[None]
+        gt = (rgb * alpha + grey * (1 - alpha)).permute(2, 0, 1)[None]
+        s = max(1, round(math.sqrt(Wv * Hv / 1.0e6)))
+        h8, w8 = -(-Hv // s // 8) * 8, -(-Wv // s // 8) * 8
+        rs, gs = (F.interpolate(x, (Hv // s, Wv // s), mode="area") for x in (r, gt))
+        pad = (0, w8 - Wv // s, 0, h8 - Hv // s)
+        rp, gp = F.pad(rs, pad, mode="replicate"), F.pad(gs, pad, mode="replicate")
+        fl = get_raft()(rp * 2 - 1, gp * 2 - 1, num_flow_updates=16)[-1][..., :Hv // s, :Wv // s]
+        back = get_raft()(gp * 2 - 1, rp * 2 - 1, num_flow_updates=16)[-1][..., :Hv // s, :Wv // s]
+        fl, back = (F.interpolate(x, (Hv, Wv), mode="bilinear") * s for x in (fl, back))
+        m = (torch.maximum(ra[..., 0], alpha[..., 0])[None, None] > 0.5).float()
+        ok = ((fl + warp(back, fl)).norm(dim=1, keepdim=True) < 1.5 * s).float() * m
+        sig = a.flow_sigma * k
+        fl = blur(fl * ok, sig) / (blur(ok, sig) + 0.1) * blur(m, 4.0 * k)
+        mag = fl.norm(dim=1, keepdim=True)
+        return fl * (mag.clamp(max=3 * a.flow_max * k) / mag.clamp_min(1e-6))
+
+    def fit_hd(steps, cap):
+        """Detail pass on the hd views. Orbit frames keep supervising everything as before; an hd step only teaches
+        the high frequencies (image minus its blur at the orbit's resolution), and only where the low-passed view
+        agrees with the low-passed render: where the generated view drew the arm or hair somewhere else, it has no
+        say, so it cannot ghost. The surface stays where the orbit frames put it (depth held, splats thin along
+        the ray), as in the front-anchor pass."""
+        for g in opts["means"].param_groups:
+            g["lr"] = 0.25 * 1.6e-4 * scene_scale
+        sched = torch.optim.lr_scheduler.ExponentialLR(opts["means"], gamma=0.01 ** (1.0 / steps))
+        strategy = MCMCStrategy(cap_max=cap, refine_stop_iter=int(steps * 0.8), verbose=False, refine_every=100)
+        strategy.check_sanity(splats, opts)
+        state = strategy.initialize_state()
+        for v in hd:  # where each view's camera really is, then a smooth warp for what a camera cannot explain
+            best = None
+            for frame, Kc, wc in v["cands"]:
+                l, K2, w2 = refine_pose(v, Kc, wc)
+                print(f"hd: {v['name']} from {frame}: pose loss {l:.4f}")
+                if best is None or l < best[0]:
+                    best = (l, K2, w2, frame)
+            v["K"], v["w2c"] = best[1], best[2]
+            v["pos"] = torch.linalg.inv(best[2][0])[:3, 3]
+            v["frame"] = best[3]
+            print(f"hd: {v['name']} -> pose from {best[3]} (loss {best[0]:.4f})")
+        with torch.no_grad():  # per view: reference depth, and the view's colours fitted to the splat's (low-pass)
+            for v in hd:
+                rc, ra, _ = render(0, cam=v, depth=True)
+                v["dref"], v["dok"] = rc[..., 3].clone(), ra[..., 0] > 0.9
+                v["sigma"] = a.hd_sigma * v["k"]
+                g = v["img"].float() / 255
+                inner = (g[..., 3] > 0.95) & v["dok"]
+                lo_r = blur(rc[..., :3].permute(2, 0, 1)[None], v["sigma"])[0]
+                lo_g = blur(g[..., :3].permute(2, 0, 1)[None], v["sigma"])[0]
+                if inner.sum() > 1000:  # affine fit on the low-passed images, applied to the full view
+                    sol = torch.linalg.lstsq(torch.cat([lo_g[:, inner].T, torch.ones_like(lo_g[:1, inner].T)], 1),
+                                             lo_r[:, inner].T).solution
+                    v["rgb"] = (torch.einsum("chw,cd->dhw", g[..., :3].permute(2, 0, 1), sol[:3])
+                                + sol[3].view(3, 1, 1)).clamp(0, 1).permute(1, 2, 0)
+                else:
+                    v["rgb"] = g[..., :3]
+                v["alpha"] = g[..., 3:4]
+                # non-rigid leftovers (the generated body is a little wider, the arm hangs a little further out):
+                # smoothed RAFT flow render -> view, the view warped onto the splat's shape
+                fl = flow_hd(rc[..., :3], ra, v["rgb"], v["alpha"], v["k"])
+                rgba = warp(torch.cat([v["rgb"], v["alpha"]], -1).permute(2, 0, 1)[None], fl)[0].permute(1, 2, 0)
+                v["rgb"], v["alpha"] = rgba[..., :3], rgba[..., 3:4]
+                v["flow_px"] = fl.norm(dim=1)[0][ra[..., 0] > 0.5].mean().item()
+                print(f"hd: {v['name']} warped onto the splat, mean flow {v['flow_px']:.1f} view px")
+        t0 = time.time()
+        agree_log = {v["name"]: [] for v in hd}
+        for step in range(steps):
+            i = int(np.random.choice(train_idx))
+            on_hd = np.random.rand() < a.hd_share
+            bk = torch.rand(3, device=dev)
+            geo = 0.0
+            if on_hd:
+                v = hd[np.random.randint(len(hd))]
+                rc, ra, info = render(i, sh_degree=a.sh_degree, cam=v, depth=True)
+                rc, dep = rc[..., :3], rc[..., 3]
+                cp = (rc + bk * (1 - ra)).permute(2, 0, 1)[None]
+                pp = (v["rgb"] * v["alpha"] + bk * (1 - v["alpha"])).permute(2, 0, 1)[None]
+                lo_c, lo_p = blur(cp, v["sigma"]), blur(pp, v["sigma"])
+                with torch.no_grad():
+                    agree = ((lo_c - lo_p).abs().mean(1)[0] < a.hd_agree) & (ra[..., 0] > 0.9) & (v["alpha"][..., 0] > 0.9)
+                    agree = erode(agree.float()[None, None], max(1, round(v["sigma"])))[0, 0] > 0.5
+                    agree_log[v["name"]].append(agree.sum().item() / max((v["alpha"][..., 0] > 0.9).sum().item(), 1))
+                hp_c, hp_p = (cp - lo_c)[0], (pp - lo_p)[0]
+                m = agree[None].expand_as(hp_c)
+                loss = a.hd_weight * (hp_c[m] - hp_p[m]).abs().mean() if m.any() else 0.0 * hp_c.sum()
+                dref, dok = v["dref"], v["dok"]
+                geo = 5.0 * (dep - dref).abs()[dok].mean() / scene_scale
+            else:
+                rc, ra, info = render(i, sh_degree=a.sh_degree)
+                rc = rc @ col_A[i].T + col_b[i] * ra
+                colors = rc + bk * (1 - ra)
+                g = target[i].float() / 255
+                ga = g[..., 3:4]
+                pixels = g[..., :3] * ga + bk * (1 - ga)
+                pixels = torch.where(ignore[i][..., None], colors.detach(), pixels)
+                cp, pp = colors.permute(2, 0, 1)[None], pixels.permute(2, 0, 1)[None]
+                loss = 0.8 * F.l1_loss(colors, pixels) + 0.2 * (1 - fused_ssim(cp, pp, padding="valid"))
+                if lpips_net is not None:
+                    y0, y1, x0, x1 = boxes[i]
+                    sz = 384
+                    cy = np.random.randint(y0, y1 - sz) if y1 - y0 > sz else (y0 + y1 - sz) // 2
+                    cx = np.random.randint(x0, x1 - sz) if x1 - x0 > sz else (x0 + x1 - sz) // 2
+                    cy, cx = max(0, min(cy, H - sz)), max(0, min(cx, W - sz))
+                    loss = loss + a.lpips * lpips_net(cp[..., cy:cy + sz, cx:cx + sz].clamp(0, 1),
+                                                      pp[..., cy:cy + sz, cx:cx + sz], normalize=True).mean()
+            loss = loss + 0.01 * torch.sigmoid(splats["opacities"]).mean() + 0.01 * torch.exp(splats["scales"]).mean()
+            ls = splats["scales"]
+            loss = loss + 0.02 * F.relu(ls.max(1).values - ls.median(1).values - math.log(8.0)).mean()
+            loss = loss + geo
+            loss.backward()
+            for o in opts.values():
+                o.step()
+                o.zero_grad(set_to_none=True)
+            col_opt.zero_grad(set_to_none=True)
+            sched.step()
+            strategy.step_post_backward(params=splats, optimizers=opts, state=state, step=step, info=info,
+                                        lr=sched.get_last_lr()[0])
+            if step % 2000 == 0:
+                print(f"[hd] step {step} GS {len(splats['means']):,} {time.time() - t0:.0f}s", flush=True)
+        log["hd_agree"] = {k: float(np.mean(x)) if x else None for k, x in agree_log.items()}
+        print("hd: share of each view's person pixels that agreed:", {k: round(v, 2) for k, v in log["hd_agree"].items() if v is not None})
+
+    def render_hd(tag):
+        """The splat from each hd view's camera at the view's resolution, next to the view: for eyeballing detail."""
+        out = result / "hd_renders"
+        out.mkdir(exist_ok=True)
+        with torch.no_grad():
+            for v in hd + ([anchor] if anchor is not None else []):
+                rc, ra, _ = render(0, cam=v)
+                r = (rc[..., :3] + (1 - ra)).clamp(0, 1)
+                g = v["img"].float() / 255
+                gt = g[..., :3] * g[..., 3:4] + (1 - g[..., 3:4])
+                y0, y1, x0, x1 = v["box"]
+                pair = torch.cat([r[y0:y1, x0:x1], gt[y0:y1, x0:x1]], 1)
+                nm = v.get("name", "front")
+                imageio.imwrite(out / f"{tag}_{nm}.jpg", (pair * 255).round().byte().cpu().numpy(), quality=93)
+
     rounds = [tuple(int(v) for v in r.split(":")) for r in a.rounds.split(",") if r]
     for k, (rs, rcap) in enumerate(rounds):
         fit(rs, rcap, f"round {k + 1}")
@@ -562,6 +786,11 @@ def main():
         n1 = len(splats["means"])
         fit(max(3000, a.steps // 2), int(n1 * 1.6), "detail", detail=(dref, dok))
         print(f"detail pass: {n1:,} -> {len(splats['means']):,} splats, front image held on the orbit's surface")
+    if hd:
+        n1 = len(splats["means"])  # share 0 = the same extra steps on the orbit only: the fair control
+        fit_hd(max(3000, a.steps // 2), int(n1 * 1.6))
+        print(f"hd pass: {n1:,} -> {len(splats['means']):,} splats")
+        render_hd("final")
     ev = evaluate(a.steps + 1, save=True)
     ev["round"] = "final"
     log["eval"].append(ev)

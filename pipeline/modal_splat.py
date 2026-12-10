@@ -309,6 +309,32 @@ def person(name: str, spec: dict | None, area: int = 921600, fast: bool = True, 
         raise
 
 
+# --- HD experiment: extra high-res views (e.g. Nano Banana 3) as a detail pass -------------------------------
+
+
+@app.function(image=train2_image, volumes={"/vol": vol}, gpu="L40S", timeout=4 * 3600)
+def train_hd(name: str, src: str, views: str, hd_share: float = 0.3, steps: int = 10000, hd_sigma: float = 1.5,
+             hd_agree: float = 0.08, hd_weight: float = 2.0):
+    """Copy /<src>/scene (frames, cut-outs, cameras) to /<name>/scene, add /_hd/<views>/ (register_hd.py output)
+    as scene/hd, and train with train_splat.py --hd. hd_share=0 is the control: the same extra steps, orbit only."""
+    import shutil
+    import subprocess
+
+    vol.reload()
+    scene, result = VOL / name / "scene", VOL / name / "gsplat2"
+    subprocess.run(["rm", "-rf", str(VOL / name)])
+    shutil.copytree(VOL / src / "scene", scene)
+    shutil.copytree(VOL / "_hd" / views, scene / "hd")
+    result.mkdir(parents=True)
+    subprocess.run(["python", "/root/train_splat.py", "--scene", str(scene), "--result", str(result),
+                    "--steps", str(steps), "--hd", str(scene / "hd"), "--hd-share", str(hd_share),
+                    "--hd-sigma", str(hd_sigma), "--hd-agree", str(hd_agree),
+                    "--hd-weight", str(hd_weight)], check=True)
+    _crop2(name, scene)
+    vol.commit()
+    return json.loads((result / "metrics.json").read_text())
+
+
 # --- local helpers ----------------------------------------------------------
 
 
@@ -332,3 +358,16 @@ def fetch_result(name: str):
     manifest = [m for m in manifest if m != name] + [name]
     manifest_path.write_text(json.dumps(manifest, indent=2))
     print(f"-> {dest / name}.ply")
+
+
+@app.local_entrypoint()
+def hd_test(src: str = "ben-body", views: str = "ben-nb3", steps: int = 10000, share: float = 0.3,
+            weight: float = 2.0, tag: str = "", control: bool = True):
+    """The HD experiment: control (share 0: same extra steps, orbit only) and hd variant, in parallel."""
+    calls = {f"{src}-hd{tag}": train_hd.spawn(f"{src}-hd{tag}", src, views, share, steps, 1.5, 0.08, weight)}
+    if control:
+        calls[f"{src}-hdc"] = train_hd.spawn(f"{src}-hdc", src, views, 0.0, steps)
+    for k, c in calls.items():
+        m = c.get()
+        e = m["eval"][-1]["all"]
+        print(k, {a: round(b, 3) for a, b in e.items()}, "agree:", m.get("hd_agree"))
