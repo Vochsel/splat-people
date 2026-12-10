@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>splat-people · jiggle</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #000; color: #ddd; font: 13px/1.4 ui-sans-serif, system-ui, sans-serif; overflow: hidden; }
+    canvas { display: block; touch-action: none; }
+    #ui { position: fixed; left: 14px; bottom: 14px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; z-index: 2; }
+    #ui button, #ui select { background: #16161a; color: #ddd; border: 1px solid #2a2a30; border-radius: 8px; padding: 7px 11px; font: inherit; cursor: pointer; }
+    #ui label { display: flex; gap: 6px; align-items: center; color: #999; }
+    #status { position: fixed; left: 14px; top: 12px; color: #888; z-index: 2; }
+    #hint { position: fixed; right: 14px; top: 12px; color: #666; z-index: 2; text-align: right; }
+  </style>
+  <script type="importmap">
+    { "imports": {
+        "three": "/vendor/three/build/three.module.js",
+        "three/addons/": "/vendor/three/examples/jsm/",
+        "@sparkjsdev/spark": "/vendor/@sparkjsdev/spark/dist/spark.module.js" } }
+  </script>
+</head>
+<body>
+<div id="status">loading…</div>
+<div id="hint">drag him around · right-drag to orbit · scroll to zoom</div>
+<div id="ui">
+  <label>wobble <input id="soft" type="range" min="0" max="1" step="0.01" value="0.55" /></label>
+  <label><input id="bones" type="checkbox" /> bones</label>
+  <select id="bg"><option value="000000">black</option><option value="111114">dark</option><option value="f2f2f2">white</option></select>
+  <button id="demo">▶ demo</button>
+  <button id="rec">● record demo (1080×1350)</button>
+</div>
+<script type="module">
+// A static splat of a person, skinned to a little skeleton (pipeline/rig.py) and driven by a position-based
+// (XPBD-style) soft-body solver: verlet particles at the joints, bone-length constraints, springs back to the rest
+// pose relative to each parent bone, and squash & stretch that keeps each bone's volume (s along it, 1/sqrt(s) across).
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { SparkRenderer, SplatMesh, SplatSkinning } from "@sparkjsdev/spark";
+
+const q = new URLSearchParams(location.search);
+const NAME = q.get("name") || "ben";
+const $ = (id) => document.getElementById(id);
+
+// ---------- three / spark ----------
+const renderer = new THREE.WebGLRenderer({ antialias: false, preserveDrawingBuffer: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+scene.add(new SparkRenderer({ renderer, covSplats: true, accumExtSplats: true }));
+const camera = new THREE.PerspectiveCamera(32, innerWidth / innerHeight, 0.01, 100);
+camera.position.set(0, 0.05, 4.4);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.ROTATE };
+controls.enableDamping = true; controls.enablePan = false;
+controls.target.set(0, 0, 0);
+addEventListener("resize", () => {
+  if (recording) return;
+  renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+});
+
+const meta = await (await fetch(`/splats/${NAME}.json`)).json();
+const rig = await (await fetch(`/splats/${NAME}.rig.json`)).json();
+const skin = new Uint8Array(await (await fetch(`/splats/${rig.skin}`)).arrayBuffer());
+
+const R = meta.rotation;
+const holder = new THREE.Group();
+holder.quaternion.setFromRotationMatrix(new THREE.Matrix4().set(R[0][0], R[0][1], R[0][2], 0, R[1][0], R[1][1], R[1][2], 0, R[2][0], R[2][1], R[2][2], 0, 0, 0, 0, 1));
+holder.scale.setScalar(1.7 / meta.height);
+const mesh = new SplatMesh({ url: `/splats/${NAME}.ply`, enableLod: false, extSplats: true, covSplats: true,
+  onProgress: (e) => ($("status").textContent = e.total ? `loading ${NAME}… ${Math.round(100 * e.loaded / e.total)}%` : "loading…") });
+mesh.position.copy(new THREE.Vector3(...meta.center)).negate();
+holder.add(mesh);
+scene.add(holder);
+await mesh.initialized;
+holder.updateMatrixWorld(true);
+const M = mesh.matrixWorld.clone(), Minv = M.clone().invert();
+const Rq = holder.quaternion.clone(), Rqi = Rq.clone().invert();
+
+// ---------- skeleton ----------
+const J = Object.keys(rig.joints);
+const jIndex = Object.fromEntries(J.map((n, i) => [n, i]));
+const rest = J.map((n) => new THREE.Vector3(...rig.joints[n]));
+const bones = rig.bones.map((b, i) => ({ ...b, i, h: jIndex[b.head], t: jIndex[b.tail], p: null }));
+const byName = Object.fromEntries(bones.map((b) => [b.name, b]));
+bones.forEach((b) => (b.p = b.parent ? byName[b.parent] : null));
+bones.forEach((b) => {
+  b.d0 = rest[b.t].clone().sub(rest[b.h]);
+  b.len = b.d0.length();
+  b.axis0 = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), b.d0.clone().normalize()); // local y = along the bone
+});
+// per-bone feel: [stiffness back to pose per 120 Hz step, how far it may squash/stretch (volume kept), damping]
+// and how far (degrees) it may swing away from that pose: a cone, so necks and spines never fold over
+const FEEL = {
+  hips: [1, 0, 0.9, 0], spine: [0.07, 0.07, 0.94, 20], chest: [0.08, 0.05, 0.94, 20], neck: [0.11, 0.03, 0.93, 22], head: [0.13, 0.02, 0.93, 22],
+  clav: [0.3, 0, 0.9, 12], upperarm: [0.025, 0, 0.965, 75], forearm: [0.04, 0, 0.96, 60], hand: [0.08, 0, 0.95, 35],
+  thigh: [0.06, 0, 0.95, 35], shin: [0.07, 0, 0.95, 35], foot: [0.25, 0, 0.92, 20], belly: [0.018, 0.4, 0.975, 25],
+};
+bones.forEach((b) => {
+  const [k, st, dmp, deg] = FEEL[b.name.replace(/^[lr](?=[a-z])/, "")] ?? [0.2, 0, 0.92, 30];
+  Object.assign(b, { k, stretch: st, damp: dmp, cone: (deg * Math.PI) / 180 });
+});
+const P0 = rest[jIndex.pelvis].clone();
+// joints carried rigidly by the body (the hips): everything else is some bone's simulated tail
+const tailOf = new Map(bones.map((b) => [b.t, b]));
+const rigidJ = J.map((_, i) => i).filter((i) => !tailOf.has(i) || tailOf.get(i).name === "hips");
+
+const N = J.length;
+const x = rest.map((v) => v.clone()), xp = rest.map((v) => v.clone());
+const Q = bones.map(() => new THREE.Quaternion());
+const S = bones.map(() => 1);
+
+// ---------- skinning ----------
+const skinning = new SplatSkinning({ mesh, numBones: bones.length, mode: "linear_blend" });
+const n = rig.splats;
+for (let i = 0; i < n; i++) {
+  const i4 = i * 4, w4 = n * 4 + i4;
+  for (let k = 0; k < 4; k++) skinning.skinData[i4 + k] = skin[w4 + k] + (skin[i4 + k] << 8);
+}
+skinning.skinTexture.needsUpdate = true;
+const tmpP = new THREE.Vector3(), tmpQ = new THREE.Quaternion(), ONE = new THREE.Vector3(1, 1, 1), tmpS = new THREE.Vector3();
+const toLocalQ = (qw) => tmpQ.copy(Rqi).multiply(qw).multiply(Rq);
+bones.forEach((b) => {
+  const qr = b.axis0.clone();
+  skinning.setRestQuatPosScale(b.i, toLocalQ(qr).clone(), rest[b.h].clone().applyMatrix4(Minv), ONE);
+});
+const restM = bones.map((b) => skinning.boneRestInvMats[b.i].clone().invert());
+const curM = new THREE.Matrix4();
+mesh.skinning = skinning;
+mesh.updateGenerator();
+$("status").textContent = `${NAME} · ${n.toLocaleString()} splats · ${bones.length} bones`;
+
+// ---------- solver ----------
+// The body is a rigid root (position, orientation, linear and angular velocity) that springs back home. Every bone
+// tail is a verlet particle, solved parent before child: it keeps its momentum, springs toward where its parent's
+// frame puts it, then keeps its length (soft bones may squash/stretch; the skin keeps their volume: s along, 1/sqrt(s)
+// across). A grabbed limb reaches for the mouse (FABRIK); whatever it can't reach pulls and twists the whole body.
+const v1 = new THREE.Vector3(), v2 = new THREE.Vector3(), v3 = new THREE.Vector3(), qa = new THREE.Quaternion(), qb = new THREE.Quaternion();
+const body = { P: P0.clone(), V: new THREE.Vector3(), O: new THREE.Quaternion(), W: new THREE.Vector3() };
+let grab = null; // { j, target, chain: [joint indices root..grabbed] | null }
+const TORSO = new Set(["pelvis", "spine", "chest", "neck", "head", "lhip", "rhip", "bellytip"].map((n) => jIndex[n])); // grabbing these moves the whole body
+
+function rigidPos(i, out) { return out.copy(rest[i]).sub(P0).applyQuaternion(body.O).add(body.P); }
+
+function chainFor(j) {
+  // walk up from the grabbed joint to the shoulder / hip / neck: those stay put, the rest reaches
+  const chain = [j];
+  let b = tailOf.get(j);
+  while (b && chain.length < 4) {
+    chain.unshift(b.h);
+    if (/upperarm|thigh|neck/.test(b.name)) break;
+    b = b.p;
+  }
+  return chain;
+}
+
+function fabrik(chain, target) {
+  const L = [];
+  for (let i = 0; i < chain.length - 1; i++) L.push(rest[chain[i + 1]].distanceTo(rest[chain[i]]));
+  const root = x[chain[0]].clone();
+  const pts = chain.map((j) => x[j].clone());
+  for (let it = 0; it < 4; it++) {
+    pts[pts.length - 1].copy(target);
+    for (let i = pts.length - 2; i >= 0; i--) pts[i].sub(pts[i + 1]).setLength(L[i]).add(pts[i + 1]);
+    pts[0].copy(root);
+    for (let i = 1; i < pts.length; i++) pts[i].sub(pts[i - 1]).setLength(L[i - 1]).add(pts[i - 1]);
+  }
+  for (let i = 1; i < pts.length; i++) x[chain[i]].lerp(pts[i], 0.5);
+}
+
+function frames() {
+  // bone rotations from where the joints are (swing from the parent's frame), and stretch
+  for (const b of bones) {
+    const parentQ = b.p ? Q[b.p.i] : body.O;
+    if (b.name === "hips") { Q[b.i].copy(body.O); S[b.i] = 1; continue; }
+    const d = v1.copy(x[b.t]).sub(x[b.h]);
+    S[b.i] = d.length() / b.len;
+    const want = v2.copy(b.d0).applyQuaternion(parentQ).normalize();
+    qa.setFromUnitVectors(want, d.normalize());
+    Q[b.i].copy(qa).multiply(parentQ);
+  }
+}
+
+const soft = () => +$("soft").value;
+function step(dt) {
+  const wob = soft();
+  // 1. the rigid body: home springs, plus the grab
+  const kh = grab ? 6 : 26, ch = grab ? 5 : 3.2, kr = grab ? 8 : 30, cr = grab ? 3 : 2.6, I = 0.12;
+  const F = v1.copy(body.P).sub(P0).multiplyScalar(-kh).addScaledVector(body.V, -ch);
+  const T = v2.set(0, 0, 0);
+  qa.copy(body.O); if (qa.w < 0) { qa.x *= -1; qa.y *= -1; qa.z *= -1; qa.w *= -1; }
+  const ang = 2 * Math.acos(Math.min(1, qa.w)), sn = Math.sqrt(Math.max(1e-12, 1 - qa.w * qa.w));
+  T.set(qa.x / sn, qa.y / sn, qa.z / sn).multiplyScalar(-kr * ang).addScaledVector(body.W, -cr);
+  if (grab) {
+    const a = TORSO.has(grab.j) ? rigidPos(grab.j, v3) : x[grab.chain ? grab.chain[0] : grab.j];
+    const pull = new THREE.Vector3().copy(grab.target).sub(grab.chain ? x[grab.j] : a);
+    if (grab.chain) {
+      // a limb only drags the body by what it can't reach: the part of the pull beyond its length
+      const reach = grab.chain.reduce((s, j, i) => (i ? s + rest[j].distanceTo(rest[grab.chain[i - 1]]) : 0), 0);
+      const fromRoot = v3.copy(grab.target).sub(x[grab.chain[0]]);
+      const over = Math.max(0, fromRoot.length() - reach * 0.97);
+      pull.copy(fromRoot).setLength(over);
+    }
+    const Fg = pull.multiplyScalar(grab.chain ? 260 : 320);
+    F.add(Fg);
+    T.add(new THREE.Vector3().copy(grab.chain ? x[grab.chain[0]] : a).sub(body.P).cross(Fg).multiplyScalar(0.6));
+  }
+  body.V.addScaledVector(F, dt); body.W.addScaledVector(T, dt / I);
+  body.P.addScaledVector(body.V, dt);
+  const w = body.W.length();
+  if (w > 1e-8) body.O.premultiply(qb.setFromAxisAngle(v3.copy(body.W).divideScalar(w), w * dt)).normalize();
+  for (const i of rigidJ) { rigidPos(i, x[i]); xp[i].copy(x[i]); }
+
+  // 2. jiggle chain, parents first
+  const kScale = 1.6 - 1.1 * wob, dampAdd = (wob - 0.5) * 0.04;
+  for (const b of bones) {
+    if (b.name === "hips") continue;
+    const parentQ = b.p ? Q[b.p.i] : body.O;
+    const t = x[b.t], h = x[b.h];
+    v1.copy(t).sub(xp[b.t]).multiplyScalar(Math.min(0.995, b.damp + dampAdd));
+    xp[b.t].copy(t);
+    t.add(v1);
+    const target = v2.copy(b.d0).applyQuaternion(parentQ).add(h);
+    t.lerp(target, Math.min(1, b.k * kScale));
+    const d = v3.copy(t).sub(h);
+    let L = d.length() || 1e-6;
+    // joint limit: keep the bone inside a cone around where its parent wants it
+    const want = v2.copy(b.d0).applyQuaternion(parentQ).normalize();
+    const cosA = d.dot(want) / L;
+    if (b.cone && cosA < Math.cos(b.cone)) {
+      qa.setFromUnitVectors(want, d.clone().divideScalar(L));
+      const angle = Math.acos(Math.max(-1, Math.min(1, cosA)));
+      qb.identity().slerp(qa, b.cone / angle);
+      d.copy(want).applyQuaternion(qb).multiplyScalar(L);
+      t.copy(h).add(d);
+    }
+    let goal = b.stretch ? Math.min(b.len * (1 + b.stretch), Math.max(b.len * (1 - b.stretch), L)) : b.len;
+    if (b.stretch) goal += (b.len - goal) * 0.06 * kScale;
+    t.copy(h).addScaledVector(d, goal / L);
+    // this bone's frame, so its children see it straight away
+    S[b.i] = goal / b.len;
+    qa.setFromUnitVectors(v1.copy(b.d0).applyQuaternion(parentQ).normalize(), d.normalize());
+    Q[b.i].copy(qa).multiply(parentQ);
+  }
+  Q[byName.hips.i].copy(body.O);
+
+  // 3. a grabbed limb reaches for the mouse
+  if (grab && grab.chain) { fabrik(grab.chain, grab.target); frames(); }
+}
+const computeFrames = frames;
+
+function pushBones() {
+  for (const b of bones) {
+    const s = Math.min(1.6, Math.max(0.6, S[b.i]));
+    const sq = b.stretch > 0.03 ? s : 1; // rigid bones keep their size; soft ones squash & stretch, volume kept
+    tmpS.set(1 / Math.sqrt(sq), sq, 1 / Math.sqrt(sq));
+    const qw = qa.copy(Q[b.i]).multiply(b.axis0);
+    // Spark multiplies restInv * M; the skin wants M * restInv, so hand it rest * (M * restInv)
+    curM.compose(tmpP.copy(x[b.h]).applyMatrix4(Minv), toLocalQ(qw), tmpS).multiply(skinning.boneRestInvMats[b.i]);
+    skinning.setBoneMatrix(b.i, curM.premultiply(restM[b.i]));
+  }
+  skinning.updateBones();
+}
+
+// ---------- bones overlay ----------
+const lines = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0x55ffaa, depthTest: false, transparent: true, opacity: 0.8 }));
+lines.renderOrder = 10;
+lines.geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(bones.length * 6), 3));
+scene.add(lines);
+function drawBones() {
+  lines.visible = $("bones").checked;
+  if (!lines.visible) return;
+  const a = lines.geometry.attributes.position.array;
+  bones.forEach((b, k) => { x[b.h].toArray(a, k * 6); x[b.t].toArray(a, k * 6 + 3); });
+  lines.geometry.attributes.position.needsUpdate = true;
+}
+
+// ---------- mouse ----------
+const ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), plane = new THREE.Plane();
+const cursor = { x: innerWidth / 2, y: innerHeight * 0.6, down: false, visible: false };
+function pickAndGrab(px, py) {
+  const r = renderer.domElement.getBoundingClientRect();
+  ndc.set(((px - r.left) / r.width) * 2 - 1, -((py - r.top) / r.height) * 2 + 1);
+  ray.setFromCamera(ndc, camera);
+  let best = -1, bd = 0.16;
+  for (let i = 0; i < N; i++) {
+    if (/top|toe/.test(J[i])) continue;
+    const d = ray.ray.distanceToPoint(x[i]);
+    if (d < bd) { bd = d; best = i; }
+  }
+  if (best < 0) {
+    // anywhere else on the body: grab the nearest point on the spine
+    let bd2 = 0.35;
+    for (const n of ["chest", "spine", "pelvis"]) { const d = ray.ray.distanceToPoint(x[jIndex[n]]); if (d < bd2) { bd2 = d; best = jIndex[n]; } }
+  }
+  if (best < 0) return false;
+  plane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(v1).negate(), x[best]);
+  grab = { j: best, target: x[best].clone(), chain: TORSO.has(best) ? null : chainFor(best) };
+  return true;
+}
+function moveGrab(px, py) {
+  if (!grab) return;
+  const r = renderer.domElement.getBoundingClientRect();
+  ndc.set(((px - r.left) / r.width) * 2 - 1, -((py - r.top) / r.height) * 2 + 1);
+  ray.setFromCamera(ndc, camera);
+  ray.ray.intersectPlane(plane, grab.target);
+}
+const el = renderer.domElement;
+el.addEventListener("pointerdown", (e) => { if (e.button === 0 && pickAndGrab(e.clientX, e.clientY)) el.setPointerCapture(e.pointerId); });
+el.addEventListener("pointermove", (e) => moveGrab(e.clientX, e.clientY));
+el.addEventListener("pointerup", () => (grab = null));
+el.addEventListener("contextmenu", (e) => e.preventDefault());
+
+// ---------- scripted demo (a fake mouse: same grab code, drawn as a cursor so recordings show it) ----------
+// path keyframes in screen fractions of the 1080x1350 frame: [t, x, y, down]
+const DEMO = [
+  [0.0, 0.78, 0.86, 0], [0.9, 0.53, 0.36, 0], [1.1, 0.53, 0.36, 1],            // reach for his chest, grab
+  [1.6, 0.30, 0.37, 1], [2.0, 0.72, 0.35, 1], [2.4, 0.30, 0.38, 1], [2.8, 0.70, 0.36, 1], [3.15, 0.5, 0.36, 1], // shake
+  [3.3, 0.5, 0.36, 0], [4.6, 0.5, 0.36, 0],                                      // let go, watch him wobble
+  [5.4, 0.63, 0.58, 0], [5.6, 0.63, 0.58, 1], [6.4, 0.86, 0.42, 1], [6.9, 0.80, 0.25, 1], [7.2, 0.80, 0.25, 0], // pull his hand up and out
+  [8.4, 0.52, 0.17, 0], [8.6, 0.52, 0.17, 1], [8.85, 0.42, 0.19, 1], [9.1, 0.62, 0.18, 1], [9.35, 0.44, 0.19, 1], [9.6, 0.58, 0.18, 1], [9.8, 0.52, 0.17, 1], [9.9, 0.52, 0.17, 0], // wobble his head
+  [10.6, 0.51, 0.47, 0], [10.8, 0.51, 0.47, 1], [11.05, 0.51, 0.36, 1], [11.3, 0.51, 0.53, 1], [11.55, 0.51, 0.38, 1], [11.8, 0.51, 0.47, 1], [11.9, 0.51, 0.47, 0], // bounce him up and down
+  [13.6, 0.75, 0.88, 0],
+];
+const DEMO_LEN = DEMO.at(-1)[0];
+const ease = (t) => t * t * (3 - 2 * t);
+function demoAt(t) {
+  let i = 0;
+  while (i < DEMO.length - 2 && DEMO[i + 1][0] <= t) i++;
+  const a = DEMO[i], b = DEMO[i + 1], k = ease(Math.min(1, Math.max(0, (t - a[0]) / (b[0] - a[0] || 1))));
+  return { fx: a[1] + (b[1] - a[1]) * k, fy: a[2] + (b[2] - a[2]) * k, down: !!a[3] && (!!b[3] || k < 1) };
+}
+let demo = null;
+function demoTick(t, view) {
+  const s = demoAt(t);
+  const px = view.x + s.fx * view.w, py = view.y + s.fy * view.h;
+  cursor.x = px; cursor.y = py; cursor.visible = true;
+  if (s.down && !cursor.down) pickAndGrab(px, py);
+  if (!s.down && cursor.down) grab = null;
+  cursor.down = s.down;
+  if (grab) moveGrab(px, py);
+}
+// the 4:5 area of the window the demo uses (same as the recorder's frame)
+function frameRect() {
+  const W = 1080, H = 1350, cw = innerWidth, ch = innerHeight, k = Math.min(cw / W, ch / H);
+  return { x: (cw - W * k) / 2, y: (ch - H * k) / 2, w: W * k, h: H * k };
+}
+
+// cursor overlay (an arrow; a filled ring when pressed)
+const overlay = document.createElement("canvas");
+Object.assign(overlay.style, { position: "fixed", left: 0, top: 0, pointerEvents: "none", zIndex: 1 });
+document.body.appendChild(overlay);
+function drawCursor(ctx, cx, cy, down, k = 1) {
+  ctx.save(); ctx.translate(cx, cy); ctx.scale(k, k);
+  if (down) { ctx.beginPath(); ctx.arc(0, 0, 15, 0, Math.PI * 2); ctx.fillStyle = "rgba(255,255,255,0.25)"; ctx.fill(); }
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, 22); ctx.lineTo(5.5, 17); ctx.lineTo(9.5, 26); ctx.lineTo(13, 24.5); ctx.lineTo(9, 15.5); ctx.lineTo(16, 15.5); ctx.closePath();
+  ctx.fillStyle = "#fff"; ctx.strokeStyle = "#000"; ctx.lineWidth = 1.6; ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+function drawOverlay() {
+  if (overlay.width !== innerWidth || overlay.height !== innerHeight) { overlay.width = innerWidth; overlay.height = innerHeight; }
+  const c = overlay.getContext("2d"); c.clearRect(0, 0, overlay.width, overlay.height);
+  if (demo && cursor.visible) drawCursor(c, cursor.x, cursor.y, cursor.down);
+}
+
+// ---------- loop ----------
+let last = performance.now(), acc = 0, recording = false;
+const H = 1 / 120;
+renderer.setAnimationLoop(() => {
+  if (recording) return;
+  const now = performance.now();
+  acc = Math.min(acc + (now - last) / 1000, 0.1); last = now;
+  if (demo) {
+    const t = (now - demo.t0) / 1000;
+    demoTick(t, frameRect());
+    if (t > DEMO_LEN) { demo = null; grab = null; cursor.visible = false; }
+  }
+  if (window.__paused) acc = 0;
+  while (acc >= H) { step(H); acc -= H; }
+  if (!window.__paused) pushBones();
+  drawBones();
+  controls.update(); renderer.render(scene, camera); drawOverlay();
+});
+
+$("bg").onchange = () => scene.background.set(`#${$("bg").value}`);
+$("demo").onclick = () => (demo = { t0: performance.now() });
+
+// ---------- recorder: the demo, frame by frame at 1080x1350 30fps, cursor drawn in, mediabunny -> mp4 ----------
+async function record() {
+  const { Output, Mp4OutputFormat, BufferTarget, CanvasSource, QUALITY_VERY_HIGH } = await import("/vendor/mediabunny/dist/bundles/mediabunny.mjs");
+  const W = 1080, Hh = 1350, fps = 30;
+  const out2d = Object.assign(document.createElement("canvas"), { width: W, height: Hh });
+  const ctx = out2d.getContext("2d");
+  const output = new Output({ format: new Mp4OutputFormat({ fastStart: "in-memory" }), target: new BufferTarget() });
+  const source = new CanvasSource(out2d, { codec: "avc", bitrate: QUALITY_VERY_HIGH });
+  output.addVideoTrack(source, { frameRate: fps });
+  await output.start();
+  recording = true;
+  const keep = { pr: renderer.getPixelRatio(), aspect: camera.aspect };
+  renderer.setPixelRatio(1); renderer.setSize(W, Hh, false); camera.aspect = W / Hh; camera.updateProjectionMatrix();
+  const view = { x: 0, y: 0, w: W, h: Hh };
+  const rect = renderer.domElement.getBoundingClientRect();
+  // the demo maps into the canvas' on-screen rect for picking; draw the cursor at the same fraction in the video
+  const tick = () => new Promise((r) => requestAnimationFrame(r));
+  const total = Math.round(DEMO_LEN * fps);
+  x.forEach((v, i) => { v.copy(rest[i]); xp[i].copy(rest[i]); });
+  body.P.copy(P0); body.V.set(0, 0, 0); body.O.identity(); body.W.set(0, 0, 0);
+  try {
+    for (let f = 0; f <= total; f++) {
+      const t = f / fps;
+      const s = demoAt(t);
+      const px = rect.left + s.fx * rect.width, py = rect.top + s.fy * rect.height;
+      if (s.down && !cursor.down) pickAndGrab(px, py);
+      if (!s.down && cursor.down) grab = null;
+      cursor.down = s.down;
+      if (grab) moveGrab(px, py);
+      for (let k = 0; k < 4; k++) step(H);
+      pushBones(); drawBones();
+      for (let r = 0; r < 3; r++) { renderer.render(scene, camera); await tick(); }
+      renderer.render(scene, camera);
+      ctx.drawImage(renderer.domElement, 0, 0, W, Hh);
+      drawCursor(ctx, s.fx * W, s.fy * Hh, s.down, 1.6);
+      await source.add(t, 1 / fps);
+      $("status").textContent = `recording ${Math.round(100 * f / total)}%`;
+    }
+    await output.finalize();
+    const buf = output.target.buffer;
+    window.__lastRecording = buf;
+    const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(new Blob([buf], { type: "video/mp4" })), download: `${NAME}-jiggle.mp4` });
+    if (q.get("save")) await fetch(q.get("save") + `${NAME}-jiggle.mp4`, { method: "POST", body: buf });
+    else a.click();
+    $("status").textContent = `saved ${NAME}-jiggle.mp4 (${(buf.byteLength / 1e6).toFixed(1)} MB)`;
+  } finally {
+    grab = null; cursor.down = false; recording = false;
+    renderer.setPixelRatio(keep.pr); renderer.setSize(innerWidth, innerHeight); camera.aspect = keep.aspect; camera.updateProjectionMatrix();
+  }
+}
+$("rec").onclick = record;
+window.__record = record;
+window.__rig = { x, xp, rest, bones, Q, S, step, pushBones, skinning, toLocalQ, Minv, THREE, computeFrames, body };
+</script>
+</body>
+</html>

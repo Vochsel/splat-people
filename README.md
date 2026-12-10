@@ -70,6 +70,16 @@ uv run pipeline/server.py                   # http://localhost:8765  (--no-deplo
 From a webcam shot or a headshot, an edit model draws the person full body first; you check that image before
 any GPU time is spent. Runs land in `out/<name>/` like any other, and the Modal job keeps going if you stop the server.
 
+To make a finished splat bendy: `rig.py` puts a 20-bone skeleton in it (body keypoints on the front photo, lifted onto
+the splat, capsule skin weights, plus a soft belly bone), and `/web/rig.html` plays it with jiggle physics you can grab
+and shake with the mouse. It skins in Spark (linear blend, covariance splats) and squashes/stretches the soft bones
+with their volume kept. "record demo" writes a 1080x1350 MP4 of a scripted drag, cursor drawn in.
+
+```bash
+uv run pipeline/rig.py ben                  # viewer/public/splats/ben.rig.json + ben.skin.bin, CPU, ~20 s
+# then http://localhost:8765/web/rig.html?name=ben
+```
+
 Other options:
 
 ```bash
@@ -110,6 +120,7 @@ Drag the `.ply` into [SuperSplat](https://superspl.at/editor) to delete leftover
 pipeline/
   make.py          front image, crops, starts the Modal job
   server.py        local web page: webcam/upload/prompt in, live Modal progress, 3D view (web/index.html)
+  rig.py           bones and skin weights for a finished splat (web/rig.html plays it with jiggle physics)
   sync.py          pulls progress and results
   images.py        image backends: Vercel AI Gateway, fal
   modal_orbit.py   HumanOrbit on Modal (orbit + cameras)
