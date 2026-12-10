@@ -70,8 +70,8 @@ uv run pipeline/server.py                   # http://localhost:8765  (--no-deplo
 From a webcam shot or a headshot, an edit model draws the person full body first; you check that image before
 any GPU time is spent. Runs land in `out/<name>/` like any other, and the Modal job keeps going if you stop the server.
 
-To make a finished splat bendy: `rig.py` puts a 20-bone skeleton in it (body keypoints on the front photo, lifted onto
-the splat, capsule skin weights, plus a soft belly bone), and `/web/rig.html` plays it with jiggle physics you can grab
+To make a finished splat bendy: `rig.py` puts a 20-bone skeleton in it (body keypoints found on a front render of the
+splat itself, capsule skin weights, plus a soft belly bone), and `/web/rig.html` plays it with jiggle physics you can grab
 and shake with the mouse. It skins in Spark (linear blend, covariance splats) and squashes/stretches the soft bones
 with their volume kept. "record demo" writes a 1080x1350 MP4 of a scripted drag, cursor drawn in.
 

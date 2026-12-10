@@ -4,11 +4,11 @@
 # ///
 """Put bones in a splat of a person standing in the usual A-pose, so the browser can bend and jiggle it.
 
-    uv run pipeline/rig.py ben          # viewer/public/splats/ben.ply + out/ben/front.png -> ben.rig.json, ben.skin.bin
+    uv run pipeline/rig.py ben          # viewer/public/splats/ben.ply -> ben.rig.json, ben.skin.bin (+ ben.rigview.png)
 
-1. Body keypoints on the front photo (RTMPose, through rtmlib).
-2. Lift them onto the splat: the photo's person box is lined up with the splat's front silhouette, and each joint
-   sits halfway between the front and back surface of the splats around it.
+1. Body keypoints (RTMPose, through rtmlib) on a front render of the splat itself, not the photo: the orbit model
+   sometimes moves the arms, and the render lines up with the splat exactly.
+2. Each joint sits halfway between the front and back surface of the splats around it.
 3. Skin weights from the distance to each bone's surface (capsules: thin arms, a fat elliptical torso), so an arm
    hanging against the torso doesn't take the side of the torso with it. Four bones per splat, blended over ~1 cm.
 4. A soft "jiggle" bone for the belly, blended on top.
@@ -39,35 +39,41 @@ def load_splat(name):
     R, s = np.array(meta["rotation"]), 1.7 / meta["height"]
     p = (d[:, :3] - meta["center"]) @ R.T * s
     op = 1 / (1 + np.exp(-d[:, props.index("opacity")]))
-    return p, op
+    rgb = np.clip(0.5 + 0.2821 * d[:, [props.index(f"f_dc_{i}") for i in range(3)]], 0, 1)
+    return p, op, rgb
 
 
-def keypoints(img_path):
-    import cv2
+PX = 1.9 / 1400  # metres per pixel of the front render (1400 px tall, a little more than the person)
+
+
+def render_front(p, op, rgb):
+    """An orthographic front view of the splat (painter's order, small discs) on studio grey, so the keypoints are
+    found on the splat's own pose: the orbit model can move arms from where they were in the photo."""
+    W, H = 900, 1400
+    img = np.full((H, W, 3), 0.78)
+    u = np.round(p[:, 0] / PX + W / 2).astype(int)
+    v = np.round((0.95 - p[:, 1]) / PX).astype(int)
+    m = (op > 0.2) & (u >= 2) & (u < W - 2) & (v >= 2) & (v < H - 2)
+    o = np.argsort(p[m, 2])  # far (−z) first; the camera looks from +z
+    uu, vv, cc, aa = u[m][o], v[m][o], rgb[m][o], np.clip(op[m][o], 0, 1)[:, None]
+    for du in (-1, 0, 1):
+        for dv in (-1, 0, 1):
+            img[vv + dv, uu + du] = img[vv + dv, uu + du] * (1 - aa) + cc * aa
+    return (img * 255).astype(np.uint8)
+
+
+def keypoints(img_rgb):
     from rtmlib import Body
-    img = cv2.imread(str(img_path))
-    kp, sc = Body(mode="performance", backend="onnxruntime", device="cpu")(img)
+    kp, sc = Body(mode="performance", backend="onnxruntime", device="cpu")(img_rgb[:, :, ::-1].copy())
     i = int(np.argmax(sc.mean(1)))
-    bg = np.median(np.concatenate([img[:20].reshape(-1, 3), img[:, :20].reshape(-1, 3), img[:, -20:].reshape(-1, 3)]), 0)
-    mask = np.abs(img.astype(float) - bg).max(2) > 18
-    mask = ndimage.binary_opening(mask, iterations=2)
-    lab, n = ndimage.label(mask)
-    if n:
-        mask = lab == (np.argmax(np.bincount(lab.ravel())[1:]) + 1)
-    ys, xs = np.nonzero(mask)
-    box = (np.percentile(xs, 0.5), np.percentile(ys, 0.2), np.percentile(xs, 99.5), np.percentile(ys, 99.8))
-    return dict(zip(COCO, kp[i])), box
+    return dict(zip(COCO, kp[i]))
 
 
-def lift(kp2, box, p, op):
-    """Image pixel -> splat (x, y) by matching the person's height and centre; z from the splats around it."""
+def lift(kp2, p, op, W=900):
+    """Front-render pixel -> splat (x, y) exactly; z halfway between the front and back surface around it."""
     solid = p[op > 0.4]
     top, bot = np.percentile(solid[:, 1], 99.8), np.percentile(solid[:, 1], 0.2)
-    xc_s = (np.percentile(solid[:, 0], 0.5) + np.percentile(solid[:, 0], 99.5)) / 2
-    x0, y0, x1, y1 = box
-    k = (top - bot) / (y1 - y0)
-    uc = (x0 + x1) / 2
-    to_xy = lambda u, v: np.array([xc_s + (u - uc) * k, top - (v - y0) * k])
+    to_xy = lambda u, v: np.array([(u - W / 2) * PX, 0.95 - v * PX])
 
     def z_at(xy, r=0.035):
         near = solid[np.hypot(solid[:, 0] - xy[0], solid[:, 1] - xy[1]) < r]
@@ -192,12 +198,13 @@ def quantise(top4, w4):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("name")
-    ap.add_argument("--front", help="the front photo (default out/<name>/front.png)")
     a = ap.parse_args()
-    p, op = load_splat(a.name)
-    front = Path(a.front) if a.front else ROOT / "out" / a.name / "front.png"
-    kp2, box = keypoints(front)
-    J, top, bot = lift(kp2, box, p, op)
+    p, op, rgb = load_splat(a.name)
+    view = render_front(p, op, rgb)
+    from PIL import Image
+    Image.fromarray(view).save(SPLATS / f"{a.name}.rigview.png")
+    kp2 = keypoints(view)
+    J, top, bot = lift(kp2, p, op)
     joints, bones = skeleton(J, top, bot)
     print(f"{a.name}: {len(p):,} splats, {len(bones)} bones; skinning…", flush=True)
     top4, w4 = capsule_weights(p, joints, bones)

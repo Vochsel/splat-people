@@ -92,12 +92,13 @@ bones.forEach((b) => {
   b.axis0 = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), b.d0.clone().normalize()); // local y = along the bone
 });
 // Per-bone feel, as a damped spring: [natural frequency (rad/s), damping ratio, squash/stretch, joint cone (degrees)].
-// SUBTLE (the default) is a real body's secondary motion: stiff, well damped, settles in ~0.3-0.5 s with at most one
-// small overshoot. LOUD is the rubbery toy; the wobble slider blends between them.
-const SUBTLE = {
-  hips: [0, 1, 0, 0], spine: [26, 0.85, 0.015, 20], chest: [26, 0.85, 0.01, 20], neck: [30, 0.9, 0, 22], head: [32, 0.9, 0, 22],
-  clav: [40, 0.9, 0, 12], upperarm: [14, 0.7, 0, 75], forearm: [16, 0.72, 0, 60], hand: [22, 0.75, 0, 35],
-  thigh: [30, 0.85, 0, 35], shin: [32, 0.85, 0, 35], foot: [40, 0.9, 0, 20], belly: [20, 0.6, 0.04, 25],
+// NATURAL (the default) is a real body being nudged: visible, weighty follow-through that settles in ~0.6-0.8 s with
+// one or two soft overshoots; arms lag and swing, chest and belly follow a little, the head stays steady.
+// LOUD is the rubbery toy; the wobble slider blends between them.
+const NATURAL = {
+  hips: [0, 1, 0, 0], spine: [22, 0.55, 0.02, 8], chest: [23, 0.55, 0.015, 8], neck: [42, 0.85, 0, 6], head: [44, 0.85, 0, 6],
+  clav: [38, 0.8, 0, 8], upperarm: [14, 0.48, 0, 30], forearm: [16, 0.5, 0, 25], hand: [22, 0.55, 0, 25],
+  thigh: [28, 0.65, 0, 15], shin: [30, 0.65, 0, 15], foot: [38, 0.8, 0, 12], belly: [15, 0.35, 0.07, 18],
 };
 const LOUD = {
   hips: [0, 1, 0, 0], spine: [32, 0.1, 0.07, 20], chest: [34, 0.1, 0.05, 20], neck: [32, 0.12, 0.03, 22], head: [36, 0.12, 0.02, 22],
@@ -109,7 +110,7 @@ const springStep = (w, zeta) => [Math.min(1, (w * H) ** 2), Math.exp(-2 * zeta *
 function applyFeel(wob) {
   for (const b of bones) {
     const key = b.name.replace(/^[lr](?=[a-z])/, "");
-    const s0 = SUBTLE[key] ?? [24, 0.8, 0, 30], s1 = LOUD[key] ?? s0, mix = (i) => s0[i] + (s1[i] - s0[i]) * wob;
+    const s0 = NATURAL[key] ?? [24, 0.8, 0, 30], s1 = LOUD[key] ?? s0, mix = (i) => s0[i] + (s1[i] - s0[i]) * wob;
     [b.k, b.damp] = springStep(mix(0), mix(1));
     b.stretch = mix(2);
     b.cone = (s0[3] * Math.PI) / 180;
@@ -202,11 +203,11 @@ let feelWob = 0;
 function step(dt) {
   const wob = soft();
   const L = (a, b) => a + (b - a) * wob;
-  // 1. the rigid body: home springs, plus the grab. Subtle: it follows a grab only partly, leans a few degrees, and
-  // comes home in a few tenths of a second; loud: it goes wherever you drag it and swings.
+  // 1. the rigid body: home springs, plus the grab. Natural: it follows a grab only partly, leans ~5 degrees, and
+  // comes home in well under a second; loud: it goes wherever you drag it and swings.
   const I = 0.12;
-  const kh = grab ? L(150, 6) : L(220, 26), ch = grab ? L(22, 5) : L(26, 3.2);
-  const kr = grab ? L(40, 8) : L(55, 30), cr = grab ? L(3.4, 3) : L(4.2, 2.6);
+  const kh = grab ? L(90, 6) : L(140, 26), ch = grab ? L(11, 5) : L(12, 3.2);
+  const kr = grab ? L(50, 8) : L(60, 30), cr = grab ? L(3.4, 3) : L(3.6, 2.6);
   const F = v1.copy(body.P).sub(P0).multiplyScalar(-kh).addScaledVector(body.V, -ch);
   const T = v2.set(0, 0, 0);
   qa.copy(body.O); if (qa.w < 0) { qa.x *= -1; qa.y *= -1; qa.z *= -1; qa.w *= -1; }
@@ -222,9 +223,9 @@ function step(dt) {
       const over = Math.max(0, fromRoot.length() - reach * 0.97);
       pull.copy(fromRoot).setLength(over);
     }
-    const Fg = pull.multiplyScalar(grab.chain ? L(120, 260) : L(260, 320));
+    const Fg = pull.multiplyScalar(grab.chain ? L(160, 260) : L(240, 320));
     F.add(Fg);
-    T.add(new THREE.Vector3().copy(grab.chain ? x[grab.chain[0]] : a).sub(body.P).cross(Fg).multiplyScalar(L(0.12, 0.6)));
+    T.add(new THREE.Vector3().copy(grab.chain ? x[grab.chain[0]] : a).sub(body.P).cross(Fg).multiplyScalar(L(0.11, 0.6)));
   }
   body.V.addScaledVector(F, dt); body.W.addScaledVector(T, dt / I);
   body.P.addScaledVector(body.V, dt);
@@ -334,16 +335,18 @@ el.addEventListener("contextmenu", (e) => e.preventDefault());
 
 // ---------- scripted demo (a fake mouse: same grab code, drawn as a cursor so recordings show it) ----------
 // path keyframes in screen fractions of the 1080x1350 frame: [t, x, y, down]
+// keyframes: [t, joint (or null for a screen position), dx, dy, mouse down] in fractions of the frame, so the same
+// script works on any rig: positions next to a joint are taken from the rest pose seen from the front
 const DEMO = [
-  [0.0, 0.80, 0.88, 0], [0.8, 0.52, 0.37, 0], [0.95, 0.52, 0.37, 1],            // reach for his chest, take hold
-  [1.45, 0.565, 0.375, 1], [1.95, 0.49, 0.365, 1], [2.3, 0.52, 0.37, 1], [2.4, 0.52, 0.37, 0], // a small tug, let go
-  [3.1, 0.63, 0.575, 0], [3.25, 0.63, 0.575, 1],                                 // take his hand
-  [4.0, 0.74, 0.43, 1], [4.35, 0.765, 0.40, 1], [4.65, 0.745, 0.42, 1], [4.95, 0.765, 0.40, 1], [5.1, 0.765, 0.40, 0], // lift it into a small wave, let go
-  [5.9, 0.41, 0.30, 0], [6.05, 0.41, 0.30, 1], [6.3, 0.45, 0.305, 1], [6.4, 0.45, 0.305, 0], // a nudge on the shoulder
-  [7.1, 0.86, 0.9, 0], [11.4, 0.86, 0.9, 0],                                     // out of the way for the orbit
+  [0.0, null, 0.82, 0.9, 0], [0.75, "lhand", 0, 0, 0], [0.9, "lhand", 0, 0, 1],     // take his hand
+  [1.6, "lhand", 0.02, -0.16, 1], [1.9, "lhand", 0.05, -0.175, 1], [2.2, "lhand", 0.015, -0.165, 1],
+  [2.5, "lhand", 0.05, -0.175, 1], [2.8, "lhand", 0.02, -0.165, 1], [2.9, "lhand", 0.02, -0.165, 0], // a little wave, let go
+  [4.3, "chest", 0.0, 0.0, 0], [4.45, "chest", 0, 0, 1], [4.85, "chest", 0.05, 0.004, 1], [4.95, "chest", 0.05, 0.004, 0], // a firm tug
+  [6.4, "rsho", -0.01, 0, 0], [6.55, "rsho", -0.01, 0, 1], [6.75, "rsho", 0.035, 0.002, 1], [6.85, "rsho", 0.035, 0.002, 0], // a nudge
+  [7.7, null, 0.86, 0.9, 0], [12.2, null, 0.86, 0.9, 0],                            // out of the way for the orbit
 ];
-// one slow turn of the camera once the hands are off: [t, degrees]
-const ORBIT = [[7.0, 0], [11.0, 360]];
+const ORBIT = [[7.6, 0], [11.9, 360]];
+const ease = (t) => t * t * (3 - 2 * t);
 function orbitAt(t) {
   const [[t0, a0], [t1, a1]] = ORBIT;
   return ((a0 + (a1 - a0) * ease(Math.min(1, Math.max(0, (t - t0) / (t1 - t0))))) * Math.PI) / 180;
@@ -354,17 +357,24 @@ function placeCamera(t) {
   camera.lookAt(0, 0, 0);
 }
 const DEMO_LEN = DEMO.at(-1)[0];
-const ease = (t) => t * t * (3 - 2 * t);
+const frontCam = new THREE.PerspectiveCamera();
+function frac(k) {
+  if (!k[1]) return [k[2], k[3]];
+  frontCam.copy(camera); frontCam.position.set(0, 0.05, 4.4); frontCam.lookAt(0, 0, 0); frontCam.updateMatrixWorld();
+  const n = rest[jIndex[k[1]]].clone().project(frontCam);
+  return [(n.x + 1) / 2 + k[2], (1 - n.y) / 2 + k[3]];
+}
 function demoAt(t) {
   let i = 0;
   while (i < DEMO.length - 2 && DEMO[i + 1][0] <= t) i++;
   const a = DEMO[i], b = DEMO[i + 1], k = ease(Math.min(1, Math.max(0, (t - a[0]) / (b[0] - a[0] || 1))));
-  return { fx: a[1] + (b[1] - a[1]) * k, fy: a[2] + (b[2] - a[2]) * k, down: !!a[3] && (!!b[3] || k < 1) };
+  const [ax, ay] = frac(a), [bx, by] = frac(b);
+  return { fx: ax + (bx - ax) * k, fy: ay + (by - ay) * k, down: !!a[4] && (!!b[4] || k < 1) };
 }
 let demo = null;
-function demoTick(t, view) {
+function demoTick(t, r) {
   const s = demoAt(t);
-  const px = view.x + s.fx * view.w, py = view.y + s.fy * view.h;
+  const px = r.left + s.fx * r.width, py = r.top + s.fy * r.height;
   cursor.x = px; cursor.y = py; cursor.visible = true;
   if (s.down && !cursor.down) pickAndGrab(px, py);
   if (!s.down && cursor.down) grab = null;
@@ -402,7 +412,7 @@ renderer.setAnimationLoop(() => {
   acc = Math.min(acc + (now - last) / 1000, 0.1); last = now;
   if (demo) {
     const t = (now - demo.t0) / 1000;
-    demoTick(t, frameRect());
+    demoTick(t, renderer.domElement.getBoundingClientRect());
     placeCamera(t);
     if (t > DEMO_LEN) { demo = null; grab = null; cursor.visible = false; controls.update(); }
   }
