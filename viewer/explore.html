@@ -24,7 +24,7 @@
     const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false, preserveDrawingBuffer: true });
     renderer.setPixelRatio(1);
     renderer.setSize(W, H);
-    renderer.setClearColor(0x0b0b0c, 1);
+    renderer.setClearColor(new URLSearchParams(location.search).get("bg") ? "#" + new URLSearchParams(location.search).get("bg") : 0x0b0b0c, 1);
     document.body.appendChild(renderer.domElement);
     const scene = new THREE.Scene();
     scene.add(new SparkRenderer({ renderer }));
