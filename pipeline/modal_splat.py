@@ -191,6 +191,7 @@ def scene_from_orbit(name: str, src: str):
 def cutout_png(name: str, files: list):
     """BiRefNet cut-outs for a few frames of /<name>/scene/images -> scene/rgba/<stem>.png.
     Mapped over many containers at once: the cut-outs were the slowest step when done in one container."""
+    import numpy as np
     from PIL import Image
     from rembg import new_session, remove
 
@@ -199,7 +200,17 @@ def cutout_png(name: str, files: list):
     session = new_session("birefnet-general")
     for f in files:
         img = Image.open(scene / "images" / f).convert("RGB")
-        remove(img, session=session).save(scene / "rgba" / (f.rsplit(".", 1)[0] + ".png"))
+        # Straight alpha. rembg.remove() returns RGB already multiplied by alpha, and the trainer composites
+        # rgb * alpha over its background, so soft edges trained as colour * alpha^2: a dark outline wherever light
+        # skin or hair met the backdrop. Take only the mask, keep the frame's own colours, and un-mix the grey
+        # backdrop from the edge pixels: C = F * a + bg * (1 - a)  ->  F = (C - bg * (1 - a)) / a.
+        # (Found and fixed by @naundob.)
+        a = np.asarray(remove(img, session=session, only_mask=True), np.float32)[..., None] / 255
+        c = np.asarray(img, np.float32)
+        bg = np.median(c[a[..., 0] < 0.02], axis=0) if (a < 0.02).any() else np.full(3, 128, np.float32)
+        fg = np.where(a > 0.98, c, (c - bg * (1 - a)) / np.maximum(a, 0.1))
+        rgba = np.concatenate([np.clip(fg, 0, 255), a * 255], -1).round().astype(np.uint8)
+        Image.fromarray(rgba, "RGBA").save(scene / "rgba" / (f.rsplit(".", 1)[0] + ".png"))
     vol.commit()
 
 

@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Explore capture</title>
+  <style>html, body { margin: 0; background: #000; color: #ccc; font: 12px monospace; } canvas { display: block; }</style>
+</head>
+<body>
+  <div id="status" style="position:fixed;top:4px;left:4px;z-index:2">…</div>
+  <script type="module">
+    // Renders a scripted "someone exploring the splat with the mouse" clip, frame by frame: a cursor drags to orbit
+    // and scroll-zooms into details. Frames go to ../out/_turntable/<out>/NNNN.png like turntable.html.
+    // URL: /explore.html?name=sitting&fy=0.6&w=1080&h=1350&seconds=7.44&out=sitting-explore
+    //   hx/hz: where the head is off the centre line (a leaning pose). fy: height of the face in the viewer's units (model 1.7 tall, centred on 0). az0: starting angle in degrees.
+    import * as THREE from "three";
+    import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
+
+    const q = new URLSearchParams(location.search);
+    const name = q.get("name"), out = q.get("out") || `${name}-explore`;
+    const W = +(q.get("w") || 1080), H = +(q.get("h") || 1350), fps = 30;
+    const T = +(q.get("seconds") || 7.44), fy = +(q.get("fy") || 0.72), az0 = +(q.get("az0") || 25);
+    const frames = Math.round(T * fps), status = document.getElementById("status");
+
+    const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false, preserveDrawingBuffer: true });
+    renderer.setPixelRatio(1);
+    renderer.setSize(W, H);
+    renderer.setClearColor(0x0b0b0c, 1);
+    document.body.appendChild(renderer.domElement);
+    const scene = new THREE.Scene();
+    scene.add(new SparkRenderer({ renderer }));
+    const camera = new THREE.PerspectiveCamera(30, W / H, 0.01, 100);
+
+    const meta = await (await fetch(`/splats/${name}.json`)).json();
+    const R = meta.rotation, holder = new THREE.Group();
+    holder.quaternion.setFromRotationMatrix(new THREE.Matrix4().set(
+      R[0][0], R[0][1], R[0][2], 0, R[1][0], R[1][1], R[1][2], 0, R[2][0], R[2][1], R[2][2], 0, 0, 0, 0, 1));
+    holder.scale.setScalar(1.7 / meta.height);
+    const mesh = new SplatMesh({ url: `/splats/${name}.ply` });
+    mesh.position.set(...meta.center).negate();
+    holder.add(mesh);
+    scene.add(holder);
+    await mesh.initialized;
+
+    // Keyframes as fractions of the clip. cam: [azimuth deg, elevation deg, distance, target y, target x].
+    // cur: cursor in fractions of the frame. mode: what the cursor is doing on the way INTO this key.
+    const hx = +(q.get("hx") || 0), hz = +(q.get("hz") || 0), d0 = +(q.get("d0") || 4.3), fd = +(q.get("fd") || 0.9), fyS = 0.5 - fy / (2 * d0 * Math.tan(Math.PI / 12));  // face on screen
+    const K = q.get("path") ? JSON.parse(q.get("path")) : [
+      { t: 0.00, cam: [az0, 4, d0, 0.0, 0], cur: [0.80, 0.82], mode: "move" },
+      { t: 0.06, cam: [az0, 4, d0, 0.0, 0], cur: [0.34, 0.56], mode: "move" },
+      { t: 0.34, cam: [az0 - 345, 9, d0, 0.0, 0], cur: [0.86, 0.52], mode: "drag" },
+      { t: 0.40, cam: [az0 - 345, 9, d0, 0.0, 0], cur: [0.50, fyS], mode: "move" },
+      { t: 0.58, cam: [az0 - 345, 5, fd, fy, 0], cur: [0.50, 0.46], mode: "zoom" },
+      { t: 0.62, cam: [az0 - 345, 5, fd, fy, 0], cur: [0.30, 0.56], mode: "move" },
+      { t: 0.86, cam: [az0 - 420, 8, fd, fy, 0], cur: [0.72, 0.52], mode: "drag" },
+      { t: 1.00, cam: [az0 - 435, 8, 1.7, fy - 0.3, 0], cur: [0.62, 0.66], mode: "zoom" },
+    ];
+    const ease = (t) => t * t * (3 - 2 * t);
+    const lerp = (a, b, t) => a + (b - a) * t;
+    function at(t) {
+      let i = 0;
+      while (i < K.length - 2 && t > K[i + 1].t) i++;
+      const a = K[i], b = K[i + 1], u = Math.min(1, Math.max(0, (t - a.t) / (b.t - a.t || 1)));
+      const e = ease(u);
+      const cam = a.cam.map((v, j) => lerp(v, b.cam[j], b.mode === "zoom" ? 1 - Math.pow(1 - u, 3) : e));
+      const cur = a.cur.map((v, j) => lerp(v, b.cur[j], e));
+      const active = u > 0 && u < 1;
+      return { cam, cur, mode: active ? b.mode : "move", u };
+    }
+
+    // Cursor overlay: a 2D canvas on top of the WebGL frame
+    const c2 = document.createElement("canvas");
+    c2.width = W; c2.height = H;
+    const g = c2.getContext("2d");
+    const S = W / 1080 * 1.5;
+    function arrow(x, y) {
+      g.save(); g.translate(x, y); g.scale(S, S);
+      g.beginPath();
+      g.moveTo(0, 0); g.lineTo(0, 22); g.lineTo(5.5, 17); g.lineTo(9.5, 26); g.lineTo(13, 24.5); g.lineTo(9, 16); g.lineTo(16, 16); g.closePath();
+      g.fillStyle = "#000"; g.strokeStyle = "#fff"; g.lineWidth = 1.6; g.lineJoin = "round";
+      g.shadowColor = "rgba(0,0,0,0.45)"; g.shadowBlur = 6; g.shadowOffsetY = 2;
+      g.fill(); g.shadowColor = "transparent"; g.stroke();
+      g.restore();
+    }
+    function press(x, y, k) {
+      g.save();
+      g.beginPath(); g.arc(x, y, 22 * S * (0.85 + 0.15 * k), 0, Math.PI * 2);
+      g.fillStyle = `rgba(255,255,255,${0.18 * k})`; g.fill();
+      g.lineWidth = 2 * S; g.strokeStyle = `rgba(255,255,255,${0.55 * k})`; g.stroke();
+      g.restore();
+    }
+    function scroll(x, y, ph) {
+      // little scroll-wheel ticks drifting up next to the cursor
+      g.save(); g.lineCap = "round";
+      for (let i = 0; i < 3; i++) {
+        const p = (ph * 3 + i / 3) % 1;
+        g.strokeStyle = `rgba(255,255,255,${0.8 * (1 - p)})`; g.lineWidth = 2.5 * S;
+        const yy = y + 34 * S - p * 26 * S;
+        g.beginPath(); g.moveTo(x + 26 * S, yy); g.lineTo(x + 34 * S, yy - 6 * S); g.lineTo(x + 42 * S, yy); g.stroke();
+      }
+      g.restore();
+    }
+
+    const tick = () => new Promise((r) => requestAnimationFrame(r));
+    let pressK = 0;
+    const from = +(q.get("from") || 0), to = Math.min(frames, +(q.get("to") || 1e9));
+    for (let i = from; i < to; i++) {
+      const t = i / (frames - 1), s = at(t);
+      const [az, el, d, ty, tx] = s.cam, A = az * Math.PI / 180, E = el * Math.PI / 180;
+      const hk = Math.min(1, Math.max(0, ty / fy)), X = tx + hx * hk, Z = hz * hk;  // slide the target onto the head
+      camera.position.set(X + Math.sin(A) * Math.cos(E) * d, ty + Math.sin(E) * d, Z + Math.cos(A) * Math.cos(E) * d);
+      camera.lookAt(X, ty, Z);
+      for (let k = 0; k < 6; k++) { renderer.render(scene, camera); await tick(); }
+      renderer.render(scene, camera);
+      g.clearRect(0, 0, W, H);
+      g.drawImage(renderer.domElement, 0, 0);
+      pressK = s.mode === "drag" ? Math.min(1, pressK + 0.34) : Math.max(0, pressK - 0.25);
+      const x = s.cur[0] * W, y = s.cur[1] * H;
+      if (pressK > 0) press(x, y, pressK);
+      if (s.mode === "zoom") scroll(x, y, s.u * 2);
+      arrow(x, y);
+      const blob = await new Promise((r) => c2.toBlob(r, "image/png"));
+      await fetch(`/api/frame?name=${encodeURIComponent(out)}&i=${i}`, { method: "POST", body: blob });
+      status.textContent = `${out} ${i + 1}/${frames}`;
+    }
+    status.textContent = `done ${out}`;
+    document.title = `done ${out}`;
+  </script>
+</body>
+</html>

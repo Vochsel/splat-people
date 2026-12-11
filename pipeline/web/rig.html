@@ -36,6 +36,7 @@
 // pose relative to each parent bone, and squash & stretch that keeps each bone's volume (s along it, 1/sqrt(s) across).
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { FBXLoader } from "three/addons/loaders/FBXLoader.js";
 import { SparkRenderer, SplatMesh, SplatSkinning } from "@sparkjsdev/spark";
 
 const q = new URLSearchParams(location.search);
@@ -126,22 +127,36 @@ const N = J.length;
 const x = rest.map((v) => v.clone()), xp = rest.map((v) => v.clone());
 const Q = bones.map(() => new THREE.Quaternion());
 const S = bones.map(() => 1);
+// Animation layer: each bone's target pose relative to its parent (A, in rest-pose axes) and the body's home
+// (offset + orientation). Clips write targets; the springs below chase them, so jiggle and follow-through stay.
+const A = bones.map(() => new THREE.Quaternion()), Agoal = bones.map(() => new THREE.Quaternion());
+const animOff = new THREE.Vector3(), animO = new THREE.Quaternion(), offGoal = new THREE.Vector3(), oGoal = new THREE.Quaternion();
+const state = { clip: null, clipT0: 0, ragdoll: false, time: 0 };
+const FLOOR = Math.min(...rest.map((v) => v.y)) - 0.005;
 
 // ---------- skinning ----------
-const skinning = new SplatSkinning({ mesh, numBones: bones.length, mode: "linear_blend" });
+// Dual-quaternion skinning by default: joints bend without the candy-wrapper smear of linear blend. Linear blend
+// (?skin=lb) is kept because only it can squash & stretch (dual quaternions carry rotation + translation only).
+const DQ = q.get("skin") !== "lb";
+const skinning = new SplatSkinning({ mesh, numBones: bones.length, mode: DQ ? "dual_quaternion" : "linear_blend" });
 const n = rig.splats;
 for (let i = 0; i < n; i++) {
   const i4 = i * 4, w4 = n * 4 + i4;
   for (let k = 0; k < 4; k++) skinning.skinData[i4 + k] = skin[w4 + k] + (skin[i4 + k] << 8);
 }
 skinning.skinTexture.needsUpdate = true;
+const qc = new THREE.Quaternion();
 const tmpP = new THREE.Vector3(), tmpQ = new THREE.Quaternion(), ONE = new THREE.Vector3(1, 1, 1), tmpS = new THREE.Vector3();
 const toLocalQ = (qw) => tmpQ.copy(Rqi).multiply(qw).multiply(Rq);
 bones.forEach((b) => {
   const qr = b.axis0.clone();
-  skinning.setRestQuatPosScale(b.i, toLocalQ(qr).clone(), rest[b.h].clone().applyMatrix4(Minv), ONE);
+  // DQ: Spark applies (rest^-1 * bone) as a rotation about the origin, so keep every rest at identity and hand it the
+  // whole rigid motion (current * rest^-1) instead; see pushBones
+  b.restQ = toLocalQ(qr).clone(); b.restP = rest[b.h].clone().applyMatrix4(Minv);
+  if (DQ) skinning.setRestQuatPos(b.i, new THREE.Quaternion(), new THREE.Vector3());
+  else skinning.setRestQuatPosScale(b.i, toLocalQ(qr).clone(), rest[b.h].clone().applyMatrix4(Minv), ONE);
 });
-const restM = bones.map((b) => skinning.boneRestInvMats[b.i].clone().invert());
+const restM = DQ ? [] : bones.map((b) => skinning.boneRestInvMats[b.i].clone().invert());
 const curM = new THREE.Matrix4();
 mesh.skinning = skinning;
 mesh.updateGenerator();
@@ -192,10 +207,111 @@ function frames() {
     if (b.name === "hips") { Q[b.i].copy(body.O); S[b.i] = 1; continue; }
     const d = v1.copy(x[b.t]).sub(x[b.h]);
     S[b.i] = d.length() / b.len;
-    const want = v2.copy(b.d0).applyQuaternion(parentQ).normalize();
+    qb.copy(parentQ).multiply(A[b.i]);
+    const want = v2.copy(b.d0).applyQuaternion(qb).normalize();
     qa.setFromUnitVectors(want, d.normalize());
-    Q[b.i].copy(qa).multiply(parentQ);
+    Q[b.i].copy(qa).multiply(qb);
   }
+}
+
+// ---------- dance clips (procedural, in beats) ----------
+// Angles in degrees, in rest-pose axes: x pitches forward/back, z raises/lowers (left arm up = +z, right arm up = -z).
+const DEG = Math.PI / 180, eul = new THREE.Euler();
+const BPM = +(q.get("bpm") || 129);
+const CONTACT = ["headtop", "head", "chest", "lsho", "rsho", "pelvis", "lhip", "rhip", "lkne", "rkne", "lank", "rank", "ltoe", "rtoe", "lelb", "relb", "lhand", "rhand"].filter((n) => n in jIndex).map((n) => jIndex[n]);
+function goal(name, x = 0, y = 0, z = 0) { const b = byName[name]; if (b) Agoal[b.i].setFromEuler(eul.set(x * DEG, y * DEG, z * DEG, "XYZ")); }
+const smooth = (t) => { t = Math.min(1, Math.max(0, t)); return t * t * (3 - 2 * t); };
+function legs(k, sway) {
+  // knees bend by k: thigh forward, shin back twice as much, foot flat; the body drops so the feet stay planted
+  goal("lthigh", -k); goal("rthigh", -k); goal("lshin", 2 * k); goal("rshin", 2 * k); goal("lfoot", -k); goal("rfoot", -k);
+  offGoal.y = -(byName.lthigh.len + byName.lshin.len) * (1 - Math.cos(k * DEG));
+  offGoal.x = sway;
+}
+const CLIPS = {
+  groove(b) { // bounce on every beat, sway every two, arms pumping
+    const ph = b * 2 * Math.PI, bounce = 0.5 - 0.5 * Math.cos(ph), s = Math.sin(ph / 2);
+    legs(10 + 14 * bounce, 0.04 * s);
+    oGoal.setFromAxisAngle(new THREE.Vector3(0, 1, 0), 12 * s * DEG);
+    goal("spine", 0, -6 * s, 3 * s); goal("chest", 4, -4 * s, 0); goal("neck", 0, 4 * s, 0); goal("head", -4 + 7 * bounce, 0, -3 * s);
+    goal("lupperarm", -25, 0, -38); goal("rupperarm", -25, 0, 38);
+    goal("lforearm", -100 - 30 * s, 0, -15); goal("rforearm", -100 + 30 * s, 0, 15);
+  },
+  handsup(b) { // hands in the air, swaying side to side
+    const ph = b * 2 * Math.PI, bounce = 0.5 - 0.5 * Math.cos(ph), s = Math.sin(ph / 2);
+    legs(8 + 12 * bounce, 0.06 * s);
+    oGoal.setFromAxisAngle(new THREE.Vector3(0, 0, 1), -5 * s * DEG);
+    goal("spine", 0, 0, 5 * s); goal("chest", -4, 0, 4 * s); goal("head", -8, 0, 6 * s);
+    goal("lclav", 0, 0, 12); goal("rclav", 0, 0, -12);
+    goal("lupperarm", -8, 0, 140 + 12 * s); goal("rupperarm", -8, 0, -140 + 12 * s);
+    goal("lforearm", 0, 0, 18 * s + 10); goal("rforearm", 0, 0, 18 * s - 10);
+  },
+  disco(b) { // the point: right arm up to the corner, down across the body, every two beats
+    const ph = b * 2 * Math.PI, bounce = 0.5 - 0.5 * Math.cos(ph), u = smooth(((b / 2) % 2 < 1 ? (b / 2) % 1 : 1 - (b / 2) % 1) * 3 - 0.5);
+    legs(8 + 10 * bounce, 0.05 * (2 * u - 1));
+    oGoal.setFromAxisAngle(new THREE.Vector3(0, 1, 0), (-14 + 28 * u) * DEG);
+    goal("spine", 0, 0, -6 + 12 * u); goal("chest", 0, -5 + 10 * u, 0); goal("head", -6 * (1 - u), 0, -6 + 12 * u);
+    goal("rupperarm", -20 * (1 - u), 0, -150 * u + 25 * (1 - u)); goal("rforearm", -30 * (1 - u), 0, 0);
+    goal("lupperarm", -10, 0, -42); goal("lforearm", -95, 0, -20);
+  },
+};
+// ---------- Mixamo clips (FBX, "without skin"), retargeted by bone direction ----------
+// Each splat bone points the way its Mixamo counterpart points; the body's home turns with the Mixamo hips (from the
+// hip line and the spine) and bobs with the hips' height. Twist along a bone is dropped.
+const MXPAIR = { spine: ["Spine", "Spine2"], chest: ["Spine2", "Neck"], neck: ["Neck", "Head"], head: ["Head", "HeadTop_End"],
+  lclav: ["LeftShoulder", "LeftArm"], lupperarm: ["LeftArm", "LeftForeArm"], lforearm: ["LeftForeArm", "LeftHand"], lhand: ["LeftHand", "LeftHandMiddle1"],
+  rclav: ["RightShoulder", "RightArm"], rupperarm: ["RightArm", "RightForeArm"], rforearm: ["RightForeArm", "RightHand"], rhand: ["RightHand", "RightHandMiddle1"],
+  lthigh: ["LeftUpLeg", "LeftLeg"], lshin: ["LeftLeg", "LeftFoot"], lfoot: ["LeftFoot", "LeftToeBase"],
+  rthigh: ["RightUpLeg", "RightLeg"], rshin: ["RightLeg", "RightFoot"], rfoot: ["RightFoot", "RightToeBase"] };
+const MX = {};
+async function loadMixamo(key, url) {
+  const g = await new FBXLoader().loadAsync(url);
+  const mixer = new THREE.AnimationMixer(g), clip = g.animations[0];
+  mixer.clipAction(clip).play();
+  const bone = {};
+  g.traverse((o) => { if (o.isBone) bone[o.name.replace(/^mixamorig\d*:?/, "")] = o; });
+  const m = { g, mixer, dur: clip.duration, bone, wp: (n, out) => out.setFromMatrixPosition(bone[n].matrixWorld) };
+  // standing hip height and average position over the clip, to turn the hips' motion into a bob and a small drift
+  let ymax = -1e9; const c = new THREE.Vector3(), t = new THREE.Vector3();
+  for (let i = 0; i < 60; i++) { mixer.setTime((i / 60) * m.dur); g.updateMatrixWorld(true); m.wp("Hips", t); ymax = Math.max(ymax, t.y); c.add(t); }
+  m.hy = ymax; m.c = c.divideScalar(60);
+  m.leg = (() => { mixer.setTime(0); g.updateMatrixWorld(true); const a = m.wp("LeftUpLeg", new THREE.Vector3()), b = m.wp("LeftLeg", new THREE.Vector3()), f = m.wp("LeftFoot", new THREE.Vector3()); return a.distanceTo(b) + b.distanceTo(f); })();
+  MX[key] = m;
+}
+const ourLeg = () => byName.lthigh.len + byName.lshin.len;
+const Qa = bones.map(() => new THREE.Quaternion());
+function mixamoPose(m, sec) {
+  m.mixer.setTime(sec % m.dur); m.g.updateMatrixWorld(true);
+  const P = (n) => m.wp(n, new THREE.Vector3());
+  // body orientation from the hip line (character's left = +x) and the spine (up)
+  const xa = P("LeftUpLeg").sub(P("RightUpLeg")).normalize(), up = P("Spine").sub(P("Hips")).normalize();
+  const za = new THREE.Vector3().crossVectors(xa, up).normalize(), ya = new THREE.Vector3().crossVectors(za, xa);
+  oGoal.setFromRotationMatrix(new THREE.Matrix4().makeBasis(xa, ya, za));
+  const k = ourLeg() / m.leg, h = P("Hips");
+  offGoal.set((h.x - m.c.x) * k * 0.6, (h.y - m.hy) * k, (h.z - m.c.z) * k * 0.6);
+  for (const b of bones) {
+    const pq = b.p ? Qa[b.p.i] : oGoal;
+    if (b.name === "hips") { Qa[b.i].copy(oGoal); continue; }
+    const pair = MXPAIR[b.name];
+    if (!pair || !m.bone[pair[0]] || !m.bone[pair[1]]) { Qa[b.i].copy(pq); Agoal[b.i].identity(); continue; }
+    const dm = P(pair[1]).sub(P(pair[0])).normalize();
+    const base = b.d0.clone().normalize().applyQuaternion(pq);
+    const sw = new THREE.Quaternion().setFromUnitVectors(base, dm);
+    Qa[b.i].copy(sw).multiply(pq);
+    Agoal[b.i].copy(pq).invert().multiply(sw).multiply(pq);
+  }
+}
+
+function animate(dt) {
+  Agoal.forEach((g) => g.identity()); offGoal.set(0, 0, 0); oGoal.identity();
+  if (state.clip && CLIPS[state.clip]) CLIPS[state.clip](((state.time - state.clipT0) * BPM) / 60);
+  else if (state.clip && MX[state.clip]) mixamoPose(MX[state.clip], state.time - state.clipT0 + (state.clipOff || 0));
+  const k = 1 - Math.exp(-dt * 10); // ease between clips
+  A.forEach((a, i) => a.slerp(Agoal[i], k)); animOff.lerp(offGoal, k); animO.slerp(oGoal, k);
+}
+function setClip(name, off = 0) { state.clip = name; state.clipT0 = state.time; state.clipOff = off; }
+function setRagdoll(on) {
+  state.ragdoll = on;
+  if (on) { setClip(null); }
 }
 
 const soft = () => +$("soft").value;
@@ -205,12 +321,16 @@ function step(dt) {
   const L = (a, b) => a + (b - a) * wob;
   // 1. the rigid body: home springs, plus the grab. Natural: it follows a grab only partly, leans ~5 degrees, and
   // comes home in well under a second; loud: it goes wherever you drag it and swings.
-  const I = 0.12;
-  const kh = grab ? L(90, 6) : L(140, 26), ch = grab ? L(11, 5) : L(12, 3.2);
-  const kr = grab ? L(50, 8) : L(60, 30), cr = grab ? L(3.4, 3) : L(3.6, 2.6);
-  const F = v1.copy(body.P).sub(P0).multiplyScalar(-kh).addScaledVector(body.V, -ch);
+  state.time += dt;
+  animate(dt);
+  const rag = state.ragdoll;
+  const I = rag ? 0.2 : 0.12;
+  let kh = grab ? L(90, 6) : L(140, 26), ch = grab ? L(11, 5) : L(12, 3.2);
+  let kr = grab ? L(50, 8) : L(60, 30), cr = grab ? L(3.4, 3) : L(3.6, 2.6);
+  if (rag) { kh = 0; kr = 0; ch = 0.25; cr = 0.5; }
+  const F = v1.copy(body.P).sub(P0).sub(animOff).multiplyScalar(-kh).addScaledVector(body.V, -ch);
   const T = v2.set(0, 0, 0);
-  qa.copy(body.O); if (qa.w < 0) { qa.x *= -1; qa.y *= -1; qa.z *= -1; qa.w *= -1; }
+  qa.copy(body.O).multiply(qb.copy(animO).invert()); if (qa.w < 0) { qa.x *= -1; qa.y *= -1; qa.z *= -1; qa.w *= -1; }
   const ang = 2 * Math.acos(Math.min(1, qa.w)), sn = Math.sqrt(Math.max(1e-12, 1 - qa.w * qa.w));
   T.set(qa.x / sn, qa.y / sn, qa.z / sn).multiplyScalar(-kr * ang).addScaledVector(body.W, -cr);
   if (grab) {
@@ -227,6 +347,18 @@ function step(dt) {
     F.add(Fg);
     T.add(new THREE.Vector3().copy(grab.chain ? x[grab.chain[0]] : a).sub(body.P).cross(Fg).multiplyScalar(L(0.11, 0.6)));
   }
+  if (rag) {
+    F.y -= 9.8;
+    // the body as one rigid piece touching the floor at a handful of points: springy contact + friction
+    for (const i of CONTACT) {
+      const p = rigidPos(i, v3), depth = FLOOR - p.y;
+      if (depth <= 0) continue;
+      const r = p.sub(body.P), vp = new THREE.Vector3().crossVectors(body.W, r).add(body.V);
+      const f = new THREE.Vector3(-vp.x * 14, Math.max(0, depth * 1600 - vp.y * 40), -vp.z * 14);
+      F.add(f); T.add(new THREE.Vector3().crossVectors(r, f));
+      v3.copy(r).add(body.P);
+    }
+  }
   body.V.addScaledVector(F, dt); body.W.addScaledVector(T, dt / I);
   body.P.addScaledVector(body.V, dt);
   const w = body.W.length();
@@ -239,30 +371,34 @@ function step(dt) {
     if (b.name === "hips") continue;
     const parentQ = b.p ? Q[b.p.i] : body.O;
     const t = x[b.t], h = x[b.h];
-    v1.copy(t).sub(xp[b.t]).multiplyScalar(b.damp);
+    v1.copy(t).sub(xp[b.t]).multiplyScalar(rag ? 0.995 : b.damp);
     xp[b.t].copy(t);
     t.add(v1);
-    const target = v2.copy(b.d0).applyQuaternion(parentQ).add(h);
-    t.lerp(target, b.k);
+    if (rag) t.y -= 9.8 * dt * dt;
+    const target = v2.copy(b.d0).applyQuaternion(A[b.i]).applyQuaternion(parentQ).add(h);
+    t.lerp(target, rag ? b.k * (/spine|chest|neck|head|clav/.test(b.name) ? 0.5 : 0.05) : b.k);
     const d = v3.copy(t).sub(h);
     let L = d.length() || 1e-6;
     // joint limit: keep the bone inside a cone around where its parent wants it
-    const want = v2.copy(b.d0).applyQuaternion(parentQ).normalize();
+    const want = v2.copy(b.d0).applyQuaternion(A[b.i]).applyQuaternion(parentQ).normalize();
     const cosA = d.dot(want) / L;
-    if (b.cone && cosA < Math.cos(b.cone)) {
+    const cone = rag && /arm|hand|thigh|shin|foot/.test(b.name) ? Math.max(b.cone, 1.3) : b.cone;
+    if (cone && cosA < Math.cos(cone)) {
       qa.setFromUnitVectors(want, d.clone().divideScalar(L));
       const angle = Math.acos(Math.max(-1, Math.min(1, cosA)));
-      qb.identity().slerp(qa, b.cone / angle);
+      qb.identity().slerp(qa, cone / angle);
       d.copy(want).applyQuaternion(qb).multiplyScalar(L);
       t.copy(h).add(d);
     }
     let goal = b.stretch ? Math.min(b.len * (1 + b.stretch), Math.max(b.len * (1 - b.stretch), L)) : b.len;
     if (b.stretch) goal += (b.len - goal) * Math.min(1, b.k * 2);
     t.copy(h).addScaledVector(d, goal / L);
-    // this bone's frame, so its children see it straight away
+    if (t.y < FLOOR) { t.y = FLOOR; xp[b.t].x += (t.x - xp[b.t].x) * 0.4; xp[b.t].z += (t.z - xp[b.t].z) * 0.4; }
+    // this bone's frame, so its children see it straight away (the animation's twist kept)
     S[b.i] = goal / b.len;
-    qa.setFromUnitVectors(v1.copy(b.d0).applyQuaternion(parentQ).normalize(), d.normalize());
-    Q[b.i].copy(qa).multiply(parentQ);
+    qb.copy(parentQ).multiply(A[b.i]);
+    qa.setFromUnitVectors(v1.copy(b.d0).applyQuaternion(qb).normalize(), d.normalize());
+    Q[b.i].copy(qa).multiply(qb);
   }
   Q[byName.hips.i].copy(body.O);
 
@@ -277,11 +413,29 @@ function pushBones() {
     const sq = b.stretch > 0.03 ? s : 1; // rigid bones keep their size; soft ones squash & stretch, volume kept
     tmpS.set(1 / Math.sqrt(sq), sq, 1 / Math.sqrt(sq));
     const qw = qa.copy(Q[b.i]).multiply(b.axis0);
+    if (DQ) {
+      // p' = R1 R0^-1 (p - t0) + t1  ->  rotation R1 R0^-1, translation t1 - (R1 R0^-1) t0
+      const rq = toLocalQ(qw).multiply(qc.copy(b.restQ).invert());
+      const t1 = tmpP.copy(x[b.h]).applyMatrix4(Minv);
+      skinning.setBoneQuatPos(b.i, rq, t1.sub(v3.copy(b.restP).applyQuaternion(rq)));
+      continue;
+    }
     // Spark multiplies restInv * M; the skin wants M * restInv, so hand it rest * (M * restInv)
     curM.compose(tmpP.copy(x[b.h]).applyMatrix4(Minv), toLocalQ(qw), tmpS).multiply(skinning.boneRestInvMats[b.i]);
     skinning.setBoneMatrix(b.i, curM.premultiply(restM[b.i]));
   }
   skinning.updateBones();
+}
+
+// ---------- floor: a soft disc so the ragdoll has somewhere to land ----------
+{
+  const c = Object.assign(document.createElement("canvas"), { width: 256, height: 256 }), g = c.getContext("2d");
+  const grd = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+  grd.addColorStop(0, "rgba(255,255,255,0.16)"); grd.addColorStop(0.6, "rgba(255,255,255,0.06)"); grd.addColorStop(1, "rgba(255,255,255,0)");
+  g.fillStyle = grd; g.fillRect(0, 0, 256, 256);
+  const floor = new THREE.Mesh(new THREE.CircleGeometry(1.9, 64), new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false }));
+  floor.rotation.x = -Math.PI / 2; floor.position.y = FLOOR; floor.visible = q.get("floor") !== "0";
+  scene.add(floor);
 }
 
 // ---------- bones overlay ----------
@@ -337,31 +491,84 @@ el.addEventListener("contextmenu", (e) => e.preventDefault());
 // path keyframes in screen fractions of the 1080x1350 frame: [t, x, y, down]
 // keyframes: [t, joint (or null for a screen position), dx, dy, mouse down] in fractions of the frame, so the same
 // script works on any rig: positions next to a joint are taken from the rest pose seen from the front
-const DEMO = [
-  [0.0, null, 0.82, 0.9, 0], [0.75, "lhand", 0, 0, 0], [0.9, "lhand", 0, 0, 1],     // take his hand
-  [1.6, "lhand", 0.02, -0.16, 1], [1.9, "lhand", 0.05, -0.175, 1], [2.2, "lhand", 0.015, -0.165, 1],
-  [2.5, "lhand", 0.05, -0.175, 1], [2.8, "lhand", 0.02, -0.165, 1], [2.9, "lhand", 0.02, -0.165, 0], // a little wave, let go
-  [4.3, "chest", 0.0, 0.0, 0], [4.45, "chest", 0, 0, 1], [4.85, "chest", 0.05, 0.004, 1], [4.95, "chest", 0.05, 0.004, 0], // a firm tug
-  [6.4, "rsho", -0.01, 0, 0], [6.55, "rsho", -0.01, 0, 1], [6.75, "rsho", 0.035, 0.002, 1], [6.85, "rsho", 0.035, 0.002, 0], // a nudge
-  [7.7, null, 0.86, 0.9, 0], [12.2, null, 0.86, 0.9, 0],                            // out of the way for the orbit
-];
-const ORBIT = [[7.6, 0], [11.9, 360]];
+// A script: cursor keys [t, joint|null, dx, dy, down] (fractions of the frame; a joint key sits on that joint as the
+// camera sees its rest position), orbit keys [t, azimuth deg, distance, camera y, target y], events [t, "clip", name]
+// or [t, "ragdoll", on]. ?script=grab|jiggle|dance|ragdoll
+const shake = (t0, j, n, amp, dt = 0.11) => Array.from({ length: n }, (_, i) => [t0 + i * dt, j, 0.01, i % 2 ? -amp : amp, 1]);
+const SCRIPTS = {
+  grab: {
+    cursor: [
+      [0.0, null, 0.82, 0.9, 0], [0.75, "lhand", 0, 0, 0], [0.9, "lhand", 0, 0, 1],
+      [1.6, "lhand", 0.02, -0.16, 1], [1.9, "lhand", 0.05, -0.175, 1], [2.2, "lhand", 0.015, -0.165, 1],
+      [2.5, "lhand", 0.05, -0.175, 1], [2.8, "lhand", 0.02, -0.165, 1], [2.9, "lhand", 0.02, -0.165, 0],
+      [4.3, "chest", 0.0, 0.0, 0], [4.45, "chest", 0, 0, 1], [4.85, "chest", 0.05, 0.004, 1], [4.95, "chest", 0.05, 0.004, 0],
+      [6.4, "rsho", -0.01, 0, 0], [6.55, "rsho", -0.01, 0, 1], [6.75, "rsho", 0.035, 0.002, 1], [6.85, "rsho", 0.035, 0.002, 0],
+      [7.7, null, 0.86, 0.9, 0], [12.2, null, 0.86, 0.9, 0]],
+    orbit: [[0, 0, 4.4, 0.05, 0], [7.6, 0, 4.4, 0.05, 0], [11.9, 360, 4.4, 0.05, 0]],
+  },
+  jiggle: { // shaking her about while the camera keeps going round
+    cursor: [
+      [0.0, null, 0.85, 0.92, 0], [0.55, "lhand", 0, 0, 0], [0.65, "lhand", 0, 0, 1],
+      ...shake(0.8, "lhand", 9, 0.07), [1.8, "lhand", 0.01, 0, 1], [1.9, "lhand", 0.01, 0, 0],
+      [2.9, "chest", 0, 0.02, 0], [3.0, "chest", 0, 0.02, 1], ...shake(3.1, "chest", 7, 0.025, 0.1).map((k, i) => [k[0], k[1], i % 2 ? -0.03 : 0.03, 0.02, 1]),
+      [3.85, "chest", 0, 0.02, 1], [3.9, "chest", 0, 0.02, 0],
+      [4.9, "rhand", 0, 0, 0], [5.0, "rhand", 0, 0, 1], ...shake(5.15, "rhand", 9, 0.07), [6.2, "rhand", 0, 0, 1], [6.3, "rhand", 0, 0, 0],
+      [7.0, "head", 0.0, -0.01, 0], [7.1, "head", 0, -0.01, 1], [7.35, "head", 0.05, -0.01, 1], [7.45, "head", 0.05, -0.01, 0],
+      [8.3, null, 0.88, 0.92, 0], [8.6, null, 0.88, 0.92, 0]],
+    orbit: [[0, 25, 4.4, 0.1, 0], [8.6, 25 - 300, 4.4, 0.1, 0]],
+  },
+  dance: { // three clips back to back, camera drifting round
+    cursor: null,
+    orbit: [[0, 20, 4.5, 0.15, -0.02], [11.2, -250, 4.5, 0.15, -0.02]],
+    events: [[0.0, "clip", "groove"], [3.72, "clip", "handsup"], [7.44, "clip", "disco"]],
+  },
+  mixamo: { // Mixamo dances retargeted onto the splat, camera drifting round
+    cursor: null,
+    orbit: [[0, 15, 4.6, 0.15, -0.05], [11.16, -230, 4.6, 0.15, -0.05]],
+    events: [[0.0, "clip", "hiphop", 1.0], [3.72, "clip", "step", 2.0], [7.44, "clip", "samba", 1.5]],
+  },
+  ragdoll: { // shove, flop, drag a limp arm, then spring back up
+    cursor: [
+      [0.0, null, 0.85, 0.9, 0], [0.7, "chest", -0.02, 0, 0], [0.8, "chest", -0.02, 0, 1],
+      [1.0, "chest", 0.08, 0.02, 1], [1.05, "chest", 0.08, 0.02, 0],
+      [2.6, null, 0.86, 0.9, 0], [8.0, null, 0.88, 0.92, 0]],
+    follow: true,
+    orbit: [[0, 30, 4.8, 0.6, -0.3], [8.0, -30, 4.6, 0.9, -0.35]],
+    events: [[0.8, "ragdoll", true], [5.6, "ragdoll", false]],
+  },
+};
+const SCRIPT = SCRIPTS[q.get("script") || "grab"];
+const DEMO = SCRIPT.cursor || [[0, null, -1, -1, 0], [SCRIPT.orbit.at(-1)[0], null, -1, -1, 0]];
 const ease = (t) => t * t * (3 - 2 * t);
 function orbitAt(t) {
-  const [[t0, a0], [t1, a1]] = ORBIT;
-  return ((a0 + (a1 - a0) * ease(Math.min(1, Math.max(0, (t - t0) / (t1 - t0))))) * Math.PI) / 180;
+  const K = SCRIPT.orbit;
+  let i = 0;
+  while (i < K.length - 2 && t > K[i + 1][0]) i++;
+  const a = K[i], b = K[i + 1] || a, k = ease(Math.min(1, Math.max(0, (t - a[0]) / (b[0] - a[0] || 1))));
+  return a.map((v, j) => v + (b[j] - v) * k);
 }
+const camT = new THREE.Vector3();
 function placeCamera(t) {
-  const a = orbitAt(t), r = 4.4;
-  camera.position.set(Math.sin(a) * r, 0.05, Math.cos(a) * r);
-  camera.lookAt(0, 0, 0);
+  const [, az, r, cy, ty] = orbitAt(t), a = az * DEG;
+  // follow the body sideways (the ragdoll can wander off)
+  if (SCRIPT.follow) camT.lerp(v3.set(body.P.x - P0.x, 0, body.P.z - P0.z), t === 0 ? 1 : 0.06); else camT.set(0, 0, 0);
+  camera.position.set(camT.x + Math.sin(a) * r, cy, camT.z + Math.cos(a) * r);
+  camera.lookAt(camT.x, ty, camT.z);
 }
-const DEMO_LEN = DEMO.at(-1)[0];
-const frontCam = new THREE.PerspectiveCamera();
+let evI = 0;
+function runEvents(t) {
+  const E = SCRIPT.events || [];
+  while (evI < E.length && E[evI][0] <= t) {
+    const [, kind, v] = E[evI++];
+    if (kind === "clip") setClip(v, E[evI - 1][3] || 0); else if (kind === "ragdoll") setRagdoll(v);
+  }
+}
+const DEMO_LEN = Math.max(DEMO.at(-1)[0], SCRIPT.orbit.at(-1)[0]);
+const projCam = new THREE.PerspectiveCamera();
 function frac(k) {
   if (!k[1]) return [k[2], k[3]];
-  frontCam.copy(camera); frontCam.position.set(0, 0.05, 4.4); frontCam.lookAt(0, 0, 0); frontCam.updateMatrixWorld();
-  const n = rest[jIndex[k[1]]].clone().project(frontCam);
+  projCam.copy(camera); projCam.updateMatrixWorld();
+  const n = rest[jIndex[k[1]]].clone().project(projCam);
   return [(n.x + 1) / 2 + k[2], (1 - n.y) / 2 + k[3]];
 }
 function demoAt(t) {
@@ -412,8 +619,9 @@ renderer.setAnimationLoop(() => {
   acc = Math.min(acc + (now - last) / 1000, 0.1); last = now;
   if (demo) {
     const t = (now - demo.t0) / 1000;
-    demoTick(t, renderer.domElement.getBoundingClientRect());
     placeCamera(t);
+    runEvents(t);
+    if (SCRIPT.cursor) demoTick(t, renderer.domElement.getBoundingClientRect());
     if (t > DEMO_LEN) { demo = null; grab = null; cursor.visible = false; controls.update(); }
   }
   if (window.__paused) acc = 0;
@@ -425,7 +633,7 @@ renderer.setAnimationLoop(() => {
 });
 
 $("bg").onchange = () => scene.background.set(`#${$("bg").value}`);
-$("demo").onclick = () => (demo = { t0: performance.now() });
+$("demo").onclick = () => { evI = 0; state.time = 0; setClip(null); setRagdoll(false); demo = { t0: performance.now() }; };
 
 // ---------- recorder: the demo, frame by frame at 1080x1350 30fps, cursor drawn in, mediabunny -> mp4 ----------
 async function record() {
@@ -447,6 +655,9 @@ async function record() {
   const total = Math.round(DEMO_LEN * fps);
   x.forEach((v, i) => { v.copy(rest[i]); xp[i].copy(rest[i]); });
   body.P.copy(P0); body.V.set(0, 0, 0); body.O.identity(); body.W.set(0, 0, 0);
+  evI = 0; state.time = 0; setClip(null); setRagdoll(false);
+  A.forEach((a) => a.identity()); animOff.set(0, 0, 0); animO.identity();
+  if (q.get("wob")) $("soft").value = q.get("wob");
   try {
     // let Spark's sort catch up at the new size before the first frame (otherwise frame 0 is black)
     placeCamera(0); pushBones();
@@ -454,7 +665,8 @@ async function record() {
     for (let f = 0; f <= total; f++) {
       const t = f / fps;
       placeCamera(t);
-      const s = demoAt(t);
+      runEvents(t);
+      const s = SCRIPT.cursor ? demoAt(t) : { fx: -1, fy: -1, down: false };
       const px = rect.left + s.fx * rect.width, py = rect.top + s.fy * rect.height;
       if (s.down && !cursor.down) pickAndGrab(px, py);
       if (!s.down && cursor.down) grab = null;
@@ -465,17 +677,17 @@ async function record() {
       for (let r = 0; r < 3; r++) { renderer.render(scene, camera); await tick(); }
       renderer.render(scene, camera);
       ctx.drawImage(renderer.domElement, 0, 0, W, Hh);
-      drawCursor(ctx, s.fx * W, s.fy * Hh, s.down, 1.6);
+      if (SCRIPT.cursor) drawCursor(ctx, s.fx * W, s.fy * Hh, s.down, 1.6);
       await source.add(t, 1 / fps);
       $("status").textContent = `recording ${Math.round(100 * f / total)}%`;
     }
     await output.finalize();
     const buf = output.target.buffer;
     window.__lastRecording = buf;
-    const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(new Blob([buf], { type: "video/mp4" })), download: `${NAME}-jiggle.mp4` });
-    if (q.get("save")) await fetch(q.get("save") + `${NAME}-jiggle.mp4`, { method: "POST", body: buf });
+    const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(new Blob([buf], { type: "video/mp4" })), download: `${NAME}-${q.get("script") || "grab"}.mp4` });
+    if (q.get("save")) await fetch(q.get("save") + `${NAME}-${q.get("script") || "grab"}.mp4`, { method: "POST", body: buf });
     else a.click();
-    $("status").textContent = `saved ${NAME}-jiggle.mp4 (${(buf.byteLength / 1e6).toFixed(1)} MB)`;
+    $("status").textContent = `saved ${NAME}-${q.get("script") || "grab"}.mp4 (${(buf.byteLength / 1e6).toFixed(1)} MB)`;
   } finally {
     grab = null; cursor.down = false; recording = false;
     renderer.setPixelRatio(keep.pr); renderer.setSize(innerWidth, innerHeight); camera.aspect = keep.aspect; camera.updateProjectionMatrix();
@@ -483,7 +695,9 @@ async function record() {
 }
 $("rec").onclick = record;
 window.__record = record;
-window.__rig = { x, xp, rest, bones, Q, S, step, pushBones, skinning, toLocalQ, Minv, THREE, computeFrames, body };
+for (const spec of (q.get("mixamo") || "").split(",").filter(Boolean)) { const [k, u] = spec.split(":"); await loadMixamo(k, `/splats/anim/${u || k}.fbx`); }
+if (q.get("autorec")) setTimeout(record, 500);
+window.__rig = { state, setClip, setRagdoll, A, x, xp, rest, bones, Q, S, step, pushBones, skinning, toLocalQ, Minv, THREE, computeFrames, body };
 </script>
 </body>
 </html>
