@@ -68,7 +68,7 @@ def tile_spec(name: str, front: Path, out: Path, collar: int | None = None) -> d
 
 def make_front(name: str, prompt: str | None = None, pose: str | None = None, front: Path | None = None,
                ref: Path | None = None, backend: str | None = None, model: str | None = None,
-               framing: str = "body", relaxed: bool = False) -> Path:
+               framing: str = "body") -> Path:
     """out/<name>/front.png: copied from `front`, or generated (from `prompt`, or drawn from the `ref` photo)."""
     out = ROOT / "out" / name
     out.mkdir(parents=True, exist_ok=True)
@@ -79,11 +79,10 @@ def make_front(name: str, prompt: str | None = None, pose: str | None = None, fr
     tmp = out / "front.download"
     default = {"head": "Portrait photo of this person", "object": "Photo of this object"}.get(
         framing, "Full-body photo of this person")
-    used = images.generate(images.prompt_for(prompt or default, pose, framing), tmp, backend, model, ref, framing,
-                           relaxed)
+    used = images.generate(images.prompt_for(prompt or default, pose, framing), tmp, backend, model, ref, framing)
     Image.open(io.BytesIO(tmp.read_bytes())).convert("RGB").save(dest)
     tmp.unlink()
-    (out / "prompt.json").write_text(json.dumps({"prompt": prompt, "pose": pose, "framing": framing, "model": used, "relaxed": relaxed},
+    (out / "prompt.json").write_text(json.dumps({"prompt": prompt, "pose": pose, "framing": framing, "model": used},
                                                 indent=1))
     return dest
 

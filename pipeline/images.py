@@ -18,11 +18,6 @@ import httpx
 
 GATEWAY = "https://ai-gateway.vercel.sh/v1"
 DEFAULT_MODEL = {"gateway": "openai/gpt-image-2.6-flare", "fal": "openai/gpt-image-2.6/flare/text-to-image"}
-# Relaxed filter (text-to-image only, never with a reference photo of a real person): BFL Flux on the gateway takes
-# providerOptions.blackForestLabs.safetyTolerance, 0 strictest .. 6 loosest; this account is approved up to 5.
-# Other gateway models answer 200 but ignore safety options, so the relaxed path always uses Flux.
-RELAXED_MODEL = "bfl/flux-2-pro"
-RELAXED_TOLERANCE = 5
 REF_MODEL = {"gateway": "google/gemini-3-pro-image", "fal": "openai/gpt-image-2.6/flare/edit"}
 REF_PROMPT = ("The same person as in the reference photo, exactly: same face, eyes, nose, smile lines, hair, beard, "
               "skin tone and build. Keep their identity; only the framing, pose, clothes and setting change")
@@ -69,21 +64,9 @@ def default_backend() -> str:
 
 
 def generate(prompt: str, dest: Path, backend: str | None = None, model: str | None = None,
-             ref: Path | None = None, framing: str = "body", relaxed: bool = False) -> str:
+             ref: Path | None = None, framing: str = "body") -> str:
     """Generate one image into dest (PNG). With `ref`, an edit model draws the person in that photo.
-    relaxed: the provider's loosest approved content filter (text-to-image only). Returns what was used."""
-    if relaxed:
-        if ref:
-            raise ValueError("the relaxed filter is for text-to-image only, not for photos of real people")
-        model = model or RELAXED_MODEL
-        if not model.startswith("bfl/"):
-            raise ValueError("the relaxed filter needs a BFL Flux model (others ignore it)")
-        print(f"[gateway] {model}  (safety tolerance {RELAXED_TOLERANCE})")
-        data = _gateway(prompt, model, framing, {"providerOptions": {"blackForestLabs": {
-            "safetyTolerance": RELAXED_TOLERANCE}}})
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-        return f"gateway:{model}:relaxed"
+    Returns what was used."""
     if ref and not backend and os.environ.get("FAL_KEY"):
         # fal's GPT Image edit holds a likeness best: prefer it when both keys are set, but fall back to the
         # gateway if fal refuses (out of credit, bad key)
@@ -108,7 +91,7 @@ def generate(prompt: str, dest: Path, backend: str | None = None, model: str | N
     return f"{backend}:{model}"
 
 
-def _gateway(prompt: str, model: str, framing: str = "body", extra: dict | None = None) -> bytes:
+def _gateway(prompt: str, model: str, framing: str = "body") -> bytes:
     (w, h), aspect = SIZES[framing]
     headers = {"Authorization": f"Bearer {os.environ['AI_GATEWAY_API_KEY']}"}
     with httpx.Client(base_url=GATEWAY, headers=headers, timeout=600) as c:
@@ -116,7 +99,7 @@ def _gateway(prompt: str, model: str, framing: str = "body", extra: dict | None 
         if kind is None:
             raise SystemExit(f"{model} is not in the gateway's model list ({GATEWAY}/models)")
         if kind == "image":  # image-only models: OpenAI-compatible images endpoint
-            body = {"model": model, "prompt": prompt, "n": 1, "size": f"{w}x{h}", **(extra or {})}
+            body = {"model": model, "prompt": prompt, "n": 1, "size": f"{w}x{h}"}
             r = c.post("/images/generations", json=body)
             if r.status_code == 400 and "size" in r.text:  # not every model takes arbitrary sizes
                 r = c.post("/images/generations", json={**body, "size": "1024x1536"})

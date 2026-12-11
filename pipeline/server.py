@@ -31,7 +31,6 @@ SPLATS = ROOT / "viewer/public/splats"
 VENDOR = ROOT / "viewer/node_modules"  # three + Spark, from the viewer's pnpm install
 sys.path.insert(0, str(Path(__file__).parent))
 import make  # noqa: E402  (loads .env)
-import images  # noqa: E402
 
 # text-to-image models the page offers (gateway ids)
 T2I_MODELS = ("openai/gpt-image-2.6-flare", "bfl/flux-2-pro", "bfl/flux-2-max", "spacexai/grok-imagine-image-2.0",
@@ -90,7 +89,7 @@ def run_info(d: Path) -> dict:
 # --- background work --------------------------------------------------------------------------------------------
 
 def make_front_job(name: str, source: str, prompt: str, image: Path | None, framing: str = "body",
-                   relaxed: bool = False, model: str | None = None):
+                   model: str | None = None):
     try:
         if source == "full":
             set_status(name, "front", "Using your photo as the front image")
@@ -102,7 +101,6 @@ def make_front_job(name: str, source: str, prompt: str, image: Path | None, fram
                     "Drawing them full body from your photo")
             set_status(name, "front", f"{what} (about a minute)")
             make.make_front(name, prompt=prompt or None, ref=image if source == "ref" else None, framing=framing,
-                            relaxed=relaxed and source == "prompt",
                             **({"backend": "gateway", "model": model} if model and source == "prompt" else {}))
         set_status(name, "review", "Check the front image, then start the splat", state="review")
     except Exception as e:
@@ -249,10 +247,7 @@ class Handler(BaseHTTPRequestHandler):
             framing = body.get("framing") if body.get("framing") in ("head", "object") else "body"
             subject = (body.get("subject") or "").strip()[:60] or ("object" if framing == "object" else "person")
             prompt = (body.get("prompt") or "").strip()
-            relaxed = bool(body.get("relaxed")) and source == "prompt"  # text-to-image only, never a real photo
             model = body.get("model") if source == "prompt" and body.get("model") in T2I_MODELS else None
-            if relaxed and not (model or "").startswith("bfl/"):
-                model = images.RELAXED_MODEL
             if source not in ("ref", "full", "prompt"):
                 return self.send(400, {"error": "source must be ref, full or prompt"})
             if source == "prompt" and not prompt:
@@ -269,9 +264,9 @@ class Handler(BaseHTTPRequestHandler):
                 image.write_bytes(base64.b64decode(data))
             (out / "request.json").write_text(json.dumps({"source": source, "prompt": prompt, "framing": framing, "subject": subject,
                                                           "image": image.name if image else None,
-                                                          "relaxed": relaxed, "model": model}))
+                                                          "model": model}))
             set_status(name, "front", "Queued")
-            threading.Thread(target=make_front_job, args=(name, source, prompt, image, framing, relaxed, model), daemon=True).start()
+            threading.Thread(target=make_front_job, args=(name, source, prompt, image, framing, model), daemon=True).start()
             return self.send(200, {"name": name})
         m = re.fullmatch(r"/api/runs/([\w-]+)/front", p)
         if m:  # make the front image again, from the same request
@@ -284,7 +279,6 @@ class Handler(BaseHTTPRequestHandler):
             image = out / req["image"] if req["image"] else None
             threading.Thread(target=make_front_job, args=(m[1], req["source"], req["prompt"], image,
                                                           req.get("framing", "body"),
-                                                          bool(req.get("relaxed")) and req["source"] == "prompt",
                                                           req.get("model")),
                              daemon=True).start()
             return self.send(200, {"name": m[1]})
