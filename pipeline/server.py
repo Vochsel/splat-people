@@ -146,6 +146,36 @@ def watcher():
         time.sleep(SYNC_EVERY)
 
 
+def delete_run(name: str) -> dict:
+    """Remove a run everywhere: out/<name>/, its splats (and the full-body / head-orbit splats it was merged from,
+    rig files included) in viewer/public/splats, and its folders on the Modal volume. A job still running on Modal
+    is not stopped and may write some files back."""
+    import shutil
+    import modal_splat as ms
+    out = OUT / name
+    names = {name}
+    try:
+        spec = json.loads((out / "run.json").read_text()).get("spec")
+        if spec:
+            names |= {spec["base"], *(t["name"] for t in spec["tiles"])}
+    except Exception:
+        pass
+    gone = []
+    for n in names:
+        for f in SPLATS.glob(f"{n}.*"):
+            f.unlink(); gone.append(f"splats/{f.name}")
+    if out.is_dir():
+        shutil.rmtree(out); gone.append(f"out/{name}/")
+    for n in names:
+        for path in (f"/{n}", f"/_humanorbit/{n}", f"/_humanorbit_in/{n}.png"):
+            try:
+                ms.vol.remove_file(path, recursive=True); gone.append(f"modal:{path}")
+            except Exception:
+                pass  # not there
+    print(f"deleted {name}: {', '.join(gone)}")
+    return {"name": name, "deleted": gone}
+
+
 # --- http -------------------------------------------------------------------------------------------------------
 
 class Handler(BaseHTTPRequestHandler):
@@ -258,6 +288,11 @@ class Handler(BaseHTTPRequestHandler):
                                                           req.get("model")),
                              daemon=True).start()
             return self.send(200, {"name": m[1]})
+        m = re.fullmatch(r"/api/runs/([\w-]+)/delete", p)
+        if m:
+            if not (OUT / m[1]).is_dir():
+                return self.send(404, {"error": "no such run"})
+            return self.send(200, delete_run(m[1]))
         m = re.fullmatch(r"/api/runs/([\w-]+)/start", p)
         if m:
             name = m[1]

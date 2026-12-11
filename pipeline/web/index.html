@@ -37,6 +37,8 @@
     .pill.review { background: #1d2c3f; color: #8cc4ff; }
     .pill.done { background: #15301f; color: var(--ok); }
     .pill.error { background: #3a1a1a; color: var(--bad); }
+    .run .head .del { margin-left: auto; font-size: 12px; padding: 3px 10px; background: transparent; color: var(--dim); border: 1px solid #3a3a42; border-radius: 999px; cursor: pointer; }
+    .run .head .del:hover { color: var(--bad); border-color: var(--bad); }
     .msg { color: var(--dim); margin-bottom: 12px; }
     .steps { display: flex; gap: 4px; margin-bottom: 14px; }
     .step { flex: 1; font-size: 12px; padding: 6px 8px; border-radius: 8px; background: #1d1d22; color: var(--dim); position: relative; overflow: hidden; }
@@ -256,8 +258,15 @@ function render(run, pos, root) {
   if (!el) {
     el = document.createElement("section");
     el.className = "card run";
-    el.innerHTML = `<div class="head"><h2></h2><span class="pill"></span></div><div class="msg"></div><div class="steps"></div><div class="grid"></div><div class="actions"></div>`;
+    el.innerHTML = `<div class="head"><h2></h2><span class="pill"></span><button class="del" title="Delete this run from disk and Modal">Delete</button></div><div class="msg"></div><div class="steps"></div><div class="grid"></div><div class="actions"></div>`;
     el.querySelector("h2").textContent = run.name;
+    el.querySelector(".del").onclick = async () => {
+      if (!confirm(`Delete "${run.name}" for good? This removes its folder, its splats and its files on Modal.`)) return;
+      const b = el.querySelector(".del"); b.disabled = true; b.textContent = "Deleting…";
+      const r = await fetch(`/api/runs/${encodeURIComponent(run.name)}/delete`, { method: "POST" });
+      if (!r.ok) { b.disabled = false; b.textContent = "Delete"; alert((await r.json()).error); return; }
+      el.remove(); els.delete(run.name);
+    };
     els.set(run.name, el);
   }
   if (root.children[pos] !== el) root.insertBefore(el, root.children[pos] || null);
