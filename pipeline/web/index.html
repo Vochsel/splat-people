@@ -114,7 +114,7 @@
             <option value="spacexai/grok-imagine-image">Grok Imagine</option>
           </select>
           <div class="check" style="margin-top:8px"><input type="checkbox" id="relaxed" /><label for="relaxed" style="margin:0">NSFW ok (relaxed filter)</label></div>
-          <div class="hint" id="relaxedHint">Loosest content filter the provider allows. Flux only (safety tolerance 5); other models ignore the setting.</div>
+          <div class="hint" id="relaxedHint">Loosest content filter the provider allows. Flux only (safety tolerance 5): ticking it switches the model to Flux 2 Pro.</div>
         </div>
         <div class="err" id="err"></div>
         <button class="go" id="create" disabled>Make the front image</button>
@@ -214,7 +214,7 @@ $("file").onchange = () => {
 };
 $("prompt").oninput = update; $("full").onchange = update;
 const flux = () => $("t2iModel").value.startsWith("bfl/");
-$("t2iModel").onchange = () => { $("relaxed").disabled = !flux(); if (!flux()) $("relaxed").checked = false; };
+$("t2iModel").onchange = () => { if (!flux()) $("relaxed").checked = false; };  // only Flux honours the relaxed filter
 $("relaxed").onchange = () => { if ($("relaxed").checked && !flux()) $("t2iModel").value = "bfl/flux-2-pro"; };
 document.querySelectorAll(".tabs button[data-src]").forEach((b) => (b.onclick = () => setSource(b.dataset.src)));
 
