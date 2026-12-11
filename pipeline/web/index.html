@@ -102,6 +102,18 @@
           <div class="hint" id="promptHint">An image model draws them full body, standing in an A-pose on a plain backdrop. That's what the orbit model wants.</div>
         </div>
         <div class="check" id="fullRow" hidden><input type="checkbox" id="full" /><label for="full" id="fullLabel" style="margin:0">This is already a full-body photo (feet in frame, plain backdrop): use it as is</label></div>
+        <div class="field" id="t2iRow" hidden>
+          <label for="t2iModel">Image model</label>
+          <select id="t2iModel">
+            <option value="openai/gpt-image-2.6-flare">GPT Image 2.6 Flare</option>
+            <option value="bfl/flux-2-pro">Flux 2 Pro</option>
+            <option value="bfl/flux-2-max">Flux 2 Max</option>
+            <option value="spacexai/grok-imagine-image-2.0">Grok Imagine 2.0</option>
+            <option value="spacexai/grok-imagine-image">Grok Imagine</option>
+          </select>
+          <div class="check" style="margin-top:8px"><input type="checkbox" id="relaxed" /><label for="relaxed" style="margin:0">NSFW ok (relaxed filter)</label></div>
+          <div class="hint" id="relaxedHint">Loosest content filter the provider allows. Flux only (safety tolerance 5); other models ignore the setting.</div>
+        </div>
         <div class="err" id="err"></div>
         <button class="go" id="create" disabled>Make the front image</button>
       </div>
@@ -148,6 +160,7 @@ function setSource(s) {
   $("preview").hidden = true; $("retake").hidden = true; $("snap").hidden = s !== "webcam";
   $("camBar").hidden = s === "prompt";
   $("fullRow").hidden = s !== "upload";
+  $("t2iRow").hidden = s !== "prompt";  // model choice + relaxed filter: text-to-image only, never a real photo
   $("shotText").hidden = false;
   $("shotText").textContent = s === "webcam" ? "Starting camera…" : s === "upload" ? "Click to choose a photo" : "No photo: the image model makes someone up";
   $("promptLabel").textContent = s === "prompt" ? "Who to generate" : "What they're wearing (optional)";
@@ -198,6 +211,9 @@ $("file").onchange = () => {
   r.readAsDataURL(f);
 };
 $("prompt").oninput = update; $("full").onchange = update;
+const flux = () => $("t2iModel").value.startsWith("bfl/");
+$("t2iModel").onchange = () => { $("relaxed").disabled = !flux(); if (!flux()) $("relaxed").checked = false; };
+$("relaxed").onchange = () => { if ($("relaxed").checked && !flux()) $("t2iModel").value = "bfl/flux-2-pro"; };
 document.querySelectorAll(".tabs button[data-src]").forEach((b) => (b.onclick = () => setSource(b.dataset.src)));
 
 $("create").onclick = async () => {
@@ -206,7 +222,8 @@ $("create").onclick = async () => {
   const source = src === "prompt" ? "prompt" : src === "upload" && $("full").checked ? "full" : "ref";
   const kind = framing === "head" ? "Portrait photo" : "Full-body photo";
   const prompt = source === "prompt" ? outfit : !outfit ? "" : framing === "object" ? `Photo of this object, ${outfit}` : `${kind} of this person, wearing ${outfit}`;
-  const r = await fetch("/api/runs", { method: "POST", body: JSON.stringify({ name: $("name").value || "person", source, prompt, image, framing, subject: $("subject").value }) });
+  const r = await fetch("/api/runs", { method: "POST", body: JSON.stringify({ name: $("name").value || "person", source, prompt, image, framing, subject: $("subject").value,
+    ...(source === "prompt" ? { model: $("t2iModel").value, relaxed: $("relaxed").checked } : {}) }) });
   const j = await r.json();
   if (!r.ok) { $("err").textContent = j.error; $("create").disabled = false; return; }
   setSource(src); $("name").value = ""; poll();
