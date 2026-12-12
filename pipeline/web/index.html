@@ -228,7 +228,7 @@ $("create").onclick = async () => {
 
 // --- runs -------------------------------------------------------------------------------------------------------
 const STEPS = [["front", "Front image", "~1 min"], ["review", "Your check", ""], ["orbit", "Orbits · A100", "~5–10 min"],
-               ["train", "Splats · L40S", "~7 min"], ["merge", "Merge", "~2 min"], ["done", "Done", ""]];
+               ["train", "Splats · L40S", "~7 min"], ["merge", "Merge", "~2 min"], ["detail", "Face detail", "~2 min"], ["done", "Done", ""]];
 const els = new Map();
 const fmt = (s) => s < 60 ? `${Math.round(s)}s` : `${Math.floor(s / 60)}m ${String(Math.round(s % 60)).padStart(2, "0")}s`;
 
@@ -269,8 +269,8 @@ function render(run, pos, root) {
   const pill = el.querySelector(".pill");
   pill.className = `pill ${state}`;
   pill.textContent = { done: "splat ready", error: "error", review: "waiting for you", live: "in progress" }[state] || state;
-  el.querySelector(".msg").textContent = run.splat ? "Done. Open it in 3D below." : st.message || "";
-  el.querySelector(".steps").innerHTML = STEPS.map(([k, label], i) =>
+  el.querySelector(".msg").textContent = run.splat && !st.message ? "Done. Open it in 3D below." : st.message || "";
+  el.querySelector(".steps").innerHTML = STEPS.map(([k, label], i) => k === "detail" && !st.portraitDetail && st.step !== k ? "" :
     `<div class="step ${stepState(run, i)}"><b>${label}</b>${stepTime(run, i)}</div>`).join("");
 
   const f = run.files, want = [];
@@ -356,12 +356,13 @@ async function view(name) {
     $("viewer").appendChild(renderer.domElement);
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x000000);
-    scene.add(new SparkRenderer({ renderer }));
+    const spark = new SparkRenderer({ renderer });
+    scene.add(spark);
     const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.01, 100);
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true; controls.autoRotate = true; controls.autoRotateSpeed = 1.5;
     addEventListener("resize", () => { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); });
-    three = { THREE, SplatMesh, scene, camera, controls, renderer, current: null, busy: false, onFrame: null };
+    three = { THREE, SplatMesh, scene, camera, controls, renderer, spark, defaultBlur: [spark.preBlurAmount, spark.blurAmount], current: null, busy: false, onFrame: null };
     renderer.setAnimationLoop(() => {
       if (!$("viewer").classList.contains("open") || three.busy) return;
       controls.update(); renderer.render(scene, camera); three.onFrame?.();
@@ -373,12 +374,14 @@ async function view(name) {
   const holder = new THREE.Group();
   holder.quaternion.setFromRotationMatrix(new THREE.Matrix4().set(R[0][0], R[0][1], R[0][2], 0, R[1][0], R[1][1], R[1][2], 0, R[2][0], R[2][1], R[2][2], 0, 0, 0, 0, 1));
   holder.scale.setScalar(1.7 / meta.height);
-  const mesh = new SplatMesh({ url: `/splats/${name}.ply`, onProgress: (e) => {
+  const mesh = new SplatMesh({ url: `/splats/${name}.ply`,
+    ...(meta.portraitDetail ? { extSplats: true, enableLod: false } : {}), onProgress: (e) => {
     $("vstatus").textContent = e.total ? `Loading ${name}… ${Math.round(100 * e.loaded / e.total)}%` : `Loading ${name}… ${(e.loaded / 1e6).toFixed(0)} MB`; } });
   mesh.position.copy(new THREE.Vector3(...meta.center)).negate();
   holder.add(mesh);
   await mesh.initialized;
   if (three.current) { scene.remove(three.current.holder); three.current.mesh.dispose(); }
+  [three.spark.preBlurAmount, three.spark.blurAmount] = meta.portraitDetail ? [.3, 0] : three.defaultBlur;
   three.current = { holder, mesh };
   scene.add(holder);
   three.name = name;

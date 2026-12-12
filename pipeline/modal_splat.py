@@ -49,6 +49,42 @@ train2_image = train_image.add_local_file(Path(__file__).parent / "train_splat.p
 tiles_image = train2_image.add_local_file(Path(__file__).parent / "train_tiles.py", "/root/train_tiles.py")
 
 
+face_image = train_image.pip_install("numba==0.60.0", "numpy<2")
+for script in ("train_splat", "face_detail", "face_registration", "face_surface"):
+    face_image = face_image.add_local_file(Path(__file__).with_name(script + ".py"), "/root/" + script + ".py")
+
+
+@app.function(image=face_image, volumes={"/vol": vol}, gpu=["A100-40GB", "A100-80GB", "L40S"],
+              cpu=5, memory=24576, timeout=600)
+def refine_portrait(name: str, base: str):
+    """Keep the unrefined files intact so a failed pass never loses a completed splat."""
+    import subprocess
+    import time
+
+    vol.reload()
+    dest = VOL / name / "portrait"
+    start = time.monotonic()
+    subprocess.run(["python", "-u", "face_detail.py", name, str(dest), base], check=True)
+    vol.commit()
+    meta = json.loads((dest / f"{name}.json").read_text())
+    return {"splats": meta["splats"], "sourcePSNR": meta["sourcePSNR"], "seconds": round(time.monotonic()-start, 1)}
+
+
+@app.local_entrypoint()
+def portrait(name: str):
+    """Reprocess an existing human run without generating another orbit."""
+    import re
+
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
+        raise ValueError("Invalid run name")
+    run = Path(__file__).parent.parent / "out" / name / "run.json"
+    if not run.exists():
+        raise ValueError("Use a local run with an out/<name>/run.json")
+    spec = json.loads(run.read_text()).get("spec")
+    print(refine_portrait.remote(name, spec["base"] if spec else name))
+    fetch_result(name, portrait=True)
+
+
 # --- steps ----------------------------------------------------------------
 
 CROP_SCRIPT = r'''
@@ -268,10 +304,10 @@ def merge_tiles(name: str, spec: dict):
 
 # --- one person, end to end, as ONE job on Modal (the laptop can go to sleep) ----------------------------------
 
-def _status(name, step, message, state="live"):
+def _status(name, step, message, state="live", **extra):
     vol.reload()
     (VOL / name).mkdir(exist_ok=True)
-    (VOL / name / "status.json").write_text(json.dumps({"step": step, "state": state, "message": message}))
+    (VOL / name / "status.json").write_text(json.dumps({"step": step, "state": state, "message": message, **extra}))
     vol.commit()
 
 
@@ -286,7 +322,8 @@ def splat_run(run: str, sh_degree: int = 0) -> dict:
 
 @app.function(image=prep_image, volumes={"/vol": vol}, timeout=8 * 3600)
 def person(name: str, spec: dict | None, area: int = 921600, fast: bool = True, sh_degree: int = 0,
-           skip_orbits: bool = False, orbit_model: str = "humanorbit", subject: str = "person"):
+           skip_orbits: bool = False, orbit_model: str = "humanorbit", subject: str = "person",
+           face_detail: bool = True):
     """/_humanorbit_in/<run>.png for every run -> HumanOrbit orbits (in parallel) -> one splat per orbit (in
     parallel) -> with a spec, the close-ups merged into /<name>/<name>.ply. Without one, <name> is a single orbit.
     orbit_model: "humanorbit" (Wan 2.1 + HumanOrbit's LoRA), or "wan22-orbit" / "wan22-rotate" (Wan 2.2 + an orbit
@@ -311,10 +348,22 @@ def person(name: str, spec: dict | None, area: int = 921600, fast: bool = True, 
         if spec:
             _status(name, "merge", "Modal: aligning the head close-up to the full body, cross-fading at the collar")
             metrics[name] = merge_tiles.remote(name, spec)
+        refined = False
+        message = "Splat ready"
+        if face_detail and orbit_model == "humanorbit" and sh_degree == 0 and subject == "person":
+            _status(name, "detail", "Refining facial detail against the original image and orbit")
+            try:
+                metrics["portraitDetail"] = refine_portrait.remote(name, spec["base"] if spec else name)
+                refined = True
+                message = "Splat ready with portrait detail"
+            except Exception as exc:
+                # Missing frame 0 or a failed alignment must never discard a usable reconstruction.
+                print("Portrait refinement unavailable:", exc)
+                message = "Base splat ready. Portrait refinement failed."
         vol.reload()
         (VOL / name / "metrics_all.json").write_text(json.dumps(metrics, indent=1))
         vol.commit()
-        _status(name, "done", "Splat ready", state="done")
+        _status(name, "done", message, state="done", portraitDetail=refined)
     except BaseException as e:
         _status(name, "error", f"Failed: {str(e)[-400:]}", state="error")
         raise
@@ -349,14 +398,21 @@ def train_hd(name: str, src: str, views: str, hd_share: float = 0.3, steps: int 
 # --- local helpers ----------------------------------------------------------
 
 
-def fetch_result(name: str):
+def fetch_result(name: str, portrait: bool = False):
     """Download <name>.ply/.json from the volume into the viewer and add it to the manifest."""
     dest = Path(__file__).parent.parent / "viewer/public/splats"
     dest.mkdir(parents=True, exist_ok=True)
-    for ext in ("ply", "json"):
-        with open(dest / f"{name}.{ext}", "wb") as f:
-            for chunk in vol.read_file(f"/{name}/{name}.{ext}"):
-                f.write(chunk)
+    folder = f"/{name}/portrait" if portrait else f"/{name}"
+    # Do not truncate a working local PLY if a large transfer is interrupted.
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory(dir=dest) as tmp:
+        for ext in ("ply", "json"):
+            with open(Path(tmp) / f"{name}.{ext}", "wb") as f:
+                for chunk in vol.read_file(f"{folder}/{name}.{ext}"):
+                    f.write(chunk)
+        for ext in ("ply", "json"):
+            (Path(tmp) / f"{name}.{ext}").replace(dest / f"{name}.{ext}")
     try:  # drop the unused colour coefficients: about a quarter of the download for the viewer
         import sys
         sys.path.insert(0, str(Path(__file__).parent))

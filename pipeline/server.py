@@ -36,7 +36,7 @@ import make  # noqa: E402  (loads .env)
 T2I_MODELS = ("openai/gpt-image-2.6-flare", "bfl/flux-2-pro", "bfl/flux-2-max", "spacexai/grok-imagine-image-2.0",
               "spacexai/grok-imagine-image")
 
-STEPS = ["front", "review", "orbit", "train", "merge", "done"]
+STEPS = ["front", "review", "orbit", "train", "merge", "detail", "done"]
 SYNC_EVERY = 10  # seconds between pulls from the Modal volume, per live run
 deploy_lock = threading.Lock()
 deployed = False
@@ -108,7 +108,8 @@ def make_front_job(name: str, source: str, prompt: str, image: Path | None, fram
         set_status(name, "front", f"Front image failed: {str(e)[-300:]}", state="error")
 
 
-def start_job(name: str, single: bool, skip_deploy: bool, orbit_model: str = "humanorbit", subject: str = "person"):
+def start_job(name: str, single: bool, skip_deploy: bool, orbit_model: str = "humanorbit",
+              subject: str = "person", human: bool = True):
     global deployed
     try:
         if not skip_deploy:
@@ -118,7 +119,7 @@ def start_job(name: str, single: bool, skip_deploy: bool, orbit_model: str = "hu
                     make.deploy()
                     deployed = True
         set_status(name, "orbit", "Uploading to Modal")
-        make.start(name, single=single, orbit_model=orbit_model, subject=subject)
+        make.start(name, single=single, orbit_model=orbit_model, subject=subject, face_detail=human)
         note_step(name)
     except Exception as e:
         traceback.print_exc()
@@ -293,7 +294,7 @@ class Handler(BaseHTTPRequestHandler):
             st = status(name)
             if not (OUT / name / "front.png").exists():
                 return self.send(400, {"error": "no front image yet"})
-            if st and st["state"] == "live" and st["step"] in ("orbit", "train", "merge"):
+            if st and st["state"] == "live" and st["step"] in ("orbit", "train", "merge", "detail"):
                 return self.send(409, {"error": "already running"})
             for f in ("timeline.json",):  # a restart times from here
                 tl = OUT / name / f
@@ -307,7 +308,8 @@ class Handler(BaseHTTPRequestHandler):
             one = req.get("framing") in ("head", "object") or bool(body.get("single"))
             model = body.get("orbit_model") if body.get("orbit_model") in ("humanorbit", "wan22-orbit", "wan22-rotate") \
                 else "humanorbit"
-            threading.Thread(target=start_job, args=(name, one, self.skip_deploy, model, req.get("subject", "person")),
+            threading.Thread(target=start_job, args=(name, one, self.skip_deploy, model, req.get("subject", "person"),
+                                                     req.get("framing") != "object"),
                              daemon=True).start()
             return self.send(200, {"name": name})
         self.send(404, {"error": "not found"})

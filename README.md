@@ -98,6 +98,28 @@ backdrop works best. The default prompt suffix asks for exactly that.
 Cost: a few cents for the image, and roughly 4 A100-minutes + 5 L40S-minutes of Modal GPU per orbit (plus model
 loading), so a dollar or two per person.
 
+## Portrait detail
+
+Default degree-zero HumanOrbit runs now refine the finished splat against the original
+image and the generated training views. This applies to both portraits and full bodies,
+after merging any head close-up. The refinement adds surface samples, fits colour and
+opacity, then adjusts visible positions to better match the source. It adds a GPU pass
+and increases the PLY size. Each subject still needs only one input image.
+
+Use `--no-face-detail` for the original route. Deploy the updated Modal app before
+using `--no-deploy`. For an existing human run with the original files and cameras
+still on the volume, run the following to update its local PLY and JSON.
+
+```bash
+uv run modal run pipeline/modal_splat.py::portrait --name alex
+```
+
+The remote original is preserved. Normal runs fall back to it if refinement fails.
+Check `portraitDetail` in the exported JSON. The two `sourcePSNR` values compare
+the original and refined outputs over the same high-confidence foreground pixels.
+These numbers measure the fitted input, not unseen angles. Base training metrics
+remain in `metrics.json`. Regenerate any existing rig because splat indices change.
+
 ## Turntable videos
 
 With the viewer running (`cd viewer && pnpm dev`), open

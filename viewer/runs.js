@@ -1,4 +1,4 @@
-const STEPS = ["front", "orbit", "train", "merge", "done"];
+const STEPS = ["front", "orbit", "train", "merge", "detail", "done"];
 // [file, label]: shown once they exist (front always)
 const SLOTS = [
   ["front.png", "Front image", "core"],
@@ -38,7 +38,7 @@ function render(run, i) {
   v2v.title = run.v2v?.model || "";
 
   const cur = run.splat ? STEPS.length : stepIndex(run);
-  el.querySelector(".steps").innerHTML = STEPS.slice(0, -1).map((s, i) =>
+  el.querySelector(".steps").innerHTML = STEPS.slice(0, -1).map((s, i) => s === "detail" && !run.status?.portraitDetail && run.status?.step !== s ? "" :
     `<span class="step ${i < cur ? "done" : i === cur && state !== "error" ? "live" : ""}">${s}</span>`).join("");
 
   const grid = el.querySelector(".grid");

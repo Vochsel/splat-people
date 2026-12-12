@@ -55,7 +55,7 @@ def sync(name: str) -> bool:
     if not (out / "metrics.json").exists():
         for e in ms.vol.listdir(f"/{body}/gsplat2/eval"):
             pull(e.path, out / "eval" / Path(e.path).name)
-        ms.fetch_result(name)
+        ms.fetch_result(name, portrait=st.get("portraitDetail", False))
         if spec:  # the plain full-body splat too, to compare
             ms.fetch_result(body)
         pull(f"/{name}/metrics_all.json", out / "metrics.json")

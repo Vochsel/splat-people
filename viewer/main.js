@@ -9,7 +9,9 @@ document.body.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x0d0d0f);
-scene.add(new SparkRenderer({ renderer }));
+const spark = new SparkRenderer({ renderer });
+scene.add(spark);
+const defaultBlur = [spark.preBlurAmount, spark.blurAmount];
 
 const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.01, 100);
 const controls = new OrbitControls(camera, renderer.domElement);
@@ -42,6 +44,7 @@ async function show(name) {
 
   const mesh = new SplatMesh({
     url: `/splats/${name}.ply`,
+    ...(meta.portraitDetail ? { extSplats: true, enableLod: false } : {}),
     onProgress: (e) => {
       if (id !== loadId) return;
       const mb = (e.loaded / 1e6).toFixed(0);
@@ -60,6 +63,7 @@ async function show(name) {
   if (id !== loadId) { mesh.dispose(); return; } // superseded while loading
 
   if (current) { scene.remove(current.holder); current.mesh.dispose(); }
+  [spark.preBlurAmount, spark.blurAmount] = meta.portraitDetail ? [.3, 0] : defaultBlur;
   current = { holder, mesh };
   scene.add(holder);
 
