@@ -28,9 +28,12 @@ speech and a preview while the 3D streams load.
 
 ### Reconstruction checks
 
-Mean absolute RGB error on the three lower-ring face crops across all 121 times.
-These are **training views**. The generator supplied the targets, so the scores cannot
-establish identity fidelity to the source or realism from an unseen camera.
+The [scorer](score_surface.py) measures mean absolute luma error on a 0–255 scale
+for cameras 00, 01 and 11 across all 121 frames. The last column compares changes
+in luma after aligning consecutive frames with optical flow. Lower is better.
+These are **training views**. The scores measure detail recovered from the generated
+views. They cannot establish skin color accuracy, identity fidelity or realism
+from an unseen camera.
 
 | Fit | Face | Eyes | Mouth | Temporal difference |
 | --- | ---: | ---: | ---: | ---: |
