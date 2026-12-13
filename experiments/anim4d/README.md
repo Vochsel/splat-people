@@ -275,8 +275,10 @@ With Chrome and FFmpeg installed, Playwright on Node's module path and the dev s
 running, capture a 4:5 portrait with the original audio. The renderer evaluates the
 4D field twice per source frame. It interpolates the tracked 3D samples between measurements.
 Set `SAMPLES=1` to export at the native 18 fps or `VIEW=turn` for a complete revolution.
-Keep the original audio in
-`out/lab/curls-speaks.mp4`. The script refuses to overwrite an existing video.
+`VIEW=freeze` holds the smile at source frame 47 while the camera travels around
+the subject for three seconds. Speech resumes at the same frame. The camera path
+and speech break are specific to Curls. Keep the original audio in
+`out/lab/curls-speaks.mp4` for a native capture. The script refuses to overwrite an existing video.
 
 ```sh
 node experiments/anim4d/capture_showcase.cjs out/lab/curls-4d.mp4
@@ -284,9 +286,21 @@ uv run python experiments/anim4d/test_pack_web.py
 node experiments/anim4d/test_demo.cjs
 ```
 
+To render the same camera move with only the public demo files, use the commands
+below. `WEB=1` loads the compact motion, SH and eye data and takes audio from
+the portrait preview. Set `PORT` to the viewer port (default 5197).
+
+```sh
+uv run experiments/anim4d/fetch_demo.py
+WEB=1 VIEW=freeze node experiments/anim4d/capture_showcase.cjs out/curls-orbit.mp4
+```
+
 The interactive files are a JSON manifest plus gzip streams named `motion.bin`,
 `sh.bin` and optionally `eyes.bin`. Serve the binary files as
 `application/octet-stream` without HTTP content encoding. The decoder handles the gzip
 payload. The portrait player uses a synchronized `portrait.mp4` as its preview and clock.
+The published `scene.v2.json` adds an optional `faceStart` index to the original
+manifest, reusing all three streams. Local packs write this field to `scene.json`
+when given a two-layer fit. Older manifests render without the angle-dependent fade.
 All geometry is in the fitted coordinate system. Hair cleanup and camera framing
 are tuned for the Curls performance. A new subject needs those settings reviewed.

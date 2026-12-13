@@ -55,6 +55,12 @@ lighting and eyes occupy 59.2 MB together. In 19 paired Chrome renders at
 576 × 720, the compact version differed from the uncompressed one by an average
 0.079 levels per RGB channel on a 0–255 scale. This is an export check only.
 
+Freezing a smile and orbiting revealed speckling where the extra face points
+were visible in profile. The player now fades those 484,000 points between
+roughly 35° and 54° from the front. The 386,500 surviving base points keep
+their directional appearance through the full orbit. This is a playback change.
+The reconstruction scores above were measured before it.
+
 The remaining weaknesses are drifting strands near the silhouette, neck specks,
 some softened mouth shapes and weaker detail outside the frontal camera group.
 The performance is a short reconstruction of one character. The camera path, crop

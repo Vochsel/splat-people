@@ -82,6 +82,11 @@ class TestWebPack(unittest.TestCase):
         self.assertEqual(len(data), 47 * rows)
         self.assertEqual(data[-1], 127)
 
+    def test_face_range_follows_support_cull(self):
+        self.meta["parentCount"] = 3
+        self.save()
+        self.assertEqual(pack(self.src, self.out)["faceStart"], 2)
+
     def test_bad_timeline(self):
         self.meta["times"] = [0, 0.7, 1]
         self.save()

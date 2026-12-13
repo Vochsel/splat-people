@@ -100,7 +100,11 @@ def pack(src, dest):
             raise ValueError("Mismatched support")
         x[:, 11] *= support / 255
     # Zero-opacity instances cannot contribute at any angle or time.
-    x = x[x[:, 11] >= 1 / 255]
+    visible = x[:, 11] >= 1 / 255
+    parent = scene.get("parentCount")
+    if parent is not None and (not isinstance(parent, int) or not 0 < parent < len(x)):
+        raise ValueError("Invalid parent count")
+    x = x[visible]
     bands = np.memmap(src / "sh.bin", dtype="<f2", mode="r").reshape(max(1, scene["directional"]), 16, 4)
     rows = x[x[:, 15] >= 0, 15].astype(np.int32)
     if np.any(rows >= scene["directional"]) or not len(x):
@@ -112,6 +116,8 @@ def pack(src, dest):
                 directional=len(rows), config=scene["config"], minimum=minimum.tolist(),
                 step=step.tolist(), motionBytes=write(dest, "motion", encode_motion(x, minimum, step)),
                 shBytes=write(dest, "sh", encode_sh(bands, rows)))
+    if parent is not None:
+        meta["faceStart"] = int(visible[:parent].sum())
     if (src / "eyes.json").exists():
         meta["eyes"] = encode_eyes(src, dest, len(times))
     with (dest / "scene.json").open("x") as stream:

@@ -21,6 +21,31 @@ if (snapshot && !/^[1-9]\d{0,5}$/.test(step)) throw Error("Invalid Curls checkpo
 if (trial && (!names.has(trial) || step)) throw Error("Choose a trial or a step");
 const suffix = trial || (snapshot && step);
 const root = curls ? (suffix ? `/out/curls360-${suffix}/` : "/out/curls360/") : "/out/anyone/";
+
+// Leave and rejoin the moving portrait at precisely the same time and pose.
+// For the sides and back, pass near the upper ring of fitted cameras. Compensate
+// for the larger camera radius optically so the subject stays in frame.
+function orbitAtPause(camera, target, unit, u) {
+  const offset = camera.position.clone().sub(target);
+  const radius = Math.hypot(offset.x, offset.z);
+  const p = u * u * (3 - 2 * u);
+  const arc = Math.sin(Math.PI * u) ** 2;
+  const yaw = Math.atan2(offset.x, offset.z) + 2 * Math.PI * p + 0.32 * Math.sin(2 * Math.PI * u);
+  const height = offset.y / radius + 0.12 * arc;
+  const distance = radius + 0.24 * unit * arc;
+  target.y += 0.007 * unit * arc;
+  target.z -= 0.072 * unit * arc;
+  camera.position.set(Math.sin(yaw), height, Math.cos(yaw)).multiplyScalar(distance).add(target);
+  const v = Math.min(1, Math.min(p, 1 - p) / 0.16);
+  const blend = v * v * (3 - 2 * v);
+  const ring = new Vector3(-0.001 + 2.712 * Math.sin(yaw), 2.201, 0.098 + 2.712 * Math.cos(yaw));
+  camera.position.lerp(ring.multiplyScalar(unit), blend);
+  target.lerp(new Vector3(0.006, 1.470, 0.062).multiplyScalar(unit), blend);
+  const scale = distance * Math.hypot(1, height) / camera.position.distanceTo(target);
+  camera.fov = 360 / Math.PI * Math.atan(Math.tan(10 * Math.PI / 180) * scale);
+  camera.lookAt(target);
+}
+
 async function load(file) {
   const res = await fetch(root + file);
   if (!res.ok) throw Error("Prepare a model with experiments/anim4d/pack_anyone.py");
@@ -30,7 +55,8 @@ async function load(file) {
 async function start() {
   const web = demo || (trial === "showcase" && query.has("web"));
   const archive = "/out/curls-4d-v1";
-  const clip = web ? await loadClip(archive, new AbortController().signal,
+  const manifest = archive + (demo ? "/scene.v2.json" : "/scene.json");
+  const clip = web ? await loadClip(manifest, new AbortController().signal,
     pct => { $("#info").textContent = `Loading 4D · ${pct}%`; }) : null;
   const [scene, bytes, bands] = clip ? [clip.scene, clip.data.buffer, clip.bands.buffer] :
     await Promise.all(["scene.json", "motion.bin", "sh.bin"].map(load));
@@ -173,7 +199,10 @@ async function start() {
     const scale = Math.min(devicePixelRatio, 1.5) * (enabled("#quality") ? 2 : 1);
     const w = Math.round(canvas.clientWidth * scale), h = Math.round(canvas.clientHeight * scale);
     if (showcase && query.has("reel")) {
+      camera.fov = 20;
       portraitCamera(camera, controls.target, 2 * Math.PI * t / times.at(-1), unit);
+      const orbit = Number(time.dataset.orbit);
+      if (orbit > 0 && orbit < 1) orbitAtPause(camera, controls.target, unit, orbit);
     } else if (arc) {
       const phase = 2*Math.PI*t/times.at(-1);
       const yaw = -0.45*Math.sin(phase);
