@@ -6,3 +6,4 @@ viewer/dist/
 viewer/public/splats/
 __pycache__/
 experiments/models/
+viewer/public/anim/

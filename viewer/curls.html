@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Curls · A moving portrait</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;background:radial-gradient(ellipse at 50% 40%,#796f62,#352f2d 72%,#211e1c);color:#fffaf2;font:14px system-ui,sans-serif}
+  canvas{width:100vw;height:100dvh;display:block;cursor:grab;touch-action:none}
+  canvas:active{cursor:grabbing}
+  header{position:fixed;top:5vh;left:4vw;pointer-events:none;text-shadow:0 2px 12px #19171380}
+  small,output,a{font:12px ui-monospace,monospace;color:#f2debb}
+  small{letter-spacing:2px}
+  h1{font:normal clamp(40px,6vw,78px)/1 Georgia,serif;letter-spacing:-.05em;margin:.14em 0 .3em}
+  header p{color:#f4e9dd;line-height:1.55}
+  #bar{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);width:min(800px,96vw);border-radius:16px;border:1px solid #ffffff35;background:#161411dd;backdrop-filter:blur(18px);display:flex;align-items:center;gap:9px;padding:10px;flex-wrap:wrap;justify-content:center}
+  button{background:#ffffff18;border:none;border-radius:9px;font:inherit;color:inherit;padding:9px 13px;cursor:pointer}
+  #play,button[aria-pressed=true]{background:#f4dfbd;color:#211910}
+  button:hover{outline:1px solid #f4dfbd}
+  input{flex:1;min-width:80px;accent-color:#f4dfbd}
+  .source{position:fixed;right:4vw;top:5vh;color:inherit}
+  @media(max-width:760px){header{top:14px}header p{display:none}small{font-size:10px}h1{font-size:32px}.source{top:16px}button{padding:7px 9px;font-size:13px}#bar{bottom:10px;gap:6px}input{min-width:50vw}}
+</style>
+<canvas aria-label="Talking Gaussian portrait. Drag to change the viewing angle."></canvas>
+<video hidden playsinline preload="auto" loop src="/out/lab/curls-4d.mp4"></video>
+<header><small>SINGLE VIEW · DEPTH ±16°</small><h1>Curls</h1>
+  <p>Drag to change angle · Scroll to zoom<br>Only the visible surface was captured</p>
+  <output>Loading the performance…</output></header>
+<a class="source" href="/out/lab/curls-speaks.mp4" target="_blank" rel="noopener">Source video ↗</a>
+<div id="bar">
+  <button id="play">Play with sound</button>
+  <input type="range" min="0" max="168" step="1" value="0" aria-label="Video frame">
+  <button id="face">Face</button>
+  <button id="look" aria-pressed="false">Sway</button>
+  <button id="mode" aria-pressed="false">Depth</button>
+  <button id="reset">Reset</button>
+</div>
+<script type="module" src="/curls.js"></script>
+</html>

@@ -64,5 +64,5 @@ function runsApi() {
 
 export default defineConfig({
   plugins: [runsApi()],
-  build: { rollupOptions: { input: { main: "index.html", runs: "runs.html", turntable: "turntable.html" } } },
+  build: { rollupOptions: { input: { main: "index.html", runs: "runs.html", turntable: "turntable.html", anyone: "anyone.html", play4d: "play4d.html", curls: "curls.html" } } },
 });

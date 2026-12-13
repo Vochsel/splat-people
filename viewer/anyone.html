@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>4DAnyone · Motion lab</title>
+<style>
+  * { box-sizing:border-box }
+  [hidden] { display:none !important }
+  #missing { line-height:1.6; max-width:90vw; overflow-wrap:anywhere; user-select:text; pointer-events:auto }
+  body { margin:0; background:radial-gradient(ellipse at 50% 40%, #48474a, #18191a 85%); color:#faf9f6; font:14px system-ui,sans-serif }
+  canvas { width:100vw; height:100dvh; display:block; touch-action:none; cursor:grab }
+  canvas:active { cursor:grabbing }
+  header { position:fixed; top:24px; left:26px; pointer-events:none; text-shadow:0 1px 5px #151515 }
+  h1 { margin:6px 0; font-weight:550; font-size:26px; letter-spacing:-1px }
+  small, output, a { font:12px ui-monospace,monospace; color:#d8d7d4 }
+  small { color:#bdedce; letter-spacing:1.4px }
+  a { pointer-events:auto }
+  #panel { display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:center; position:fixed; bottom:18px; left:50%; transform:translateX(-50%); width:min(840px,95vw); border:1px solid #ffffff25; background:#171719e8; border-radius:16px; padding:12px; backdrop-filter:blur(14px) }
+  input { accent-color:#aceac3 }
+  #time { flex:auto; min-width:80px }
+  output { min-width:68px }
+  select,button { font:inherit; background:#363638; color:inherit; border:0; padding:8px 12px; cursor:pointer; border-radius:8px }
+  button[aria-pressed=true],#play { color:#15231e; background:#bdedce }
+  @media(max-width:700px) {header {left:14px;top:12px} h1 {font-size:19px} select,button {padding:6px 8px;font-size:12px} #panel{gap:6px;padding:8px;bottom:8px} #time{width:45vw} }
+</style>
+<canvas aria-label="Interactive 4D Gaussian splats. Drag to orbit, scroll to zoom, right drag to pan."></canvas>
+<header><small>MOTION LAB &nbsp; / &nbsp; 360° · 4D GAUSSIANS</small><h1>4DAnyone</h1>
+  <a href="https://github.com/ant-research/4DAnyone">Ant Research</a> · <span id="source"></span>
+  <p id="info">Loading the 4D model…</p>
+  <div hidden id="missing">
+    <a href="https://vochsel.com/splats/curls-4d">Play the 4D demo online</a> or cache it locally and reload.<br>
+    <code>uv run experiments/anim4d/fetch_demo.py</code>
+  </div>
+</header>
+<div id="panel">
+  <button id="play">Pause</button><input id="time" type="range" min="0" value="0" step="1" aria-label="Frame"><output></output>
+  <button id="detail" hidden aria-pressed="false">Video detail</button>
+  <button id="eyes" hidden aria-pressed="true">Tracked eyes</button>
+  <button id="angular" aria-pressed="true" title="Toggle the learned spherical harmonic color coefficients">View color</button>
+  <button id="quality" aria-pressed="false" title="Render twice as many pixels in each dimension">2× render</button>
+  <select id="pose" aria-label="Jump to a fitted camera"><option value="">Free orbit</option></select>
+  <button id="face">Face</button><button id="reset">Reset</button>
+</div>
+<script type="module" src="/anyone.js"></script>
+</html>

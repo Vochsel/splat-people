@@ -1,0 +1,64 @@
+--- a/fdanyone/video.py
++++ b/fdanyone/video.py
+@@ -469,4 +469,5 @@
+     fps: Fraction,
+     *,
++    lossless_rgb: bool = False,
+     crf: int = 18,
+     preset: str = "medium",
+@@ -483,9 +484,9 @@
+     height, width = first.shape[:2]
+     with av.open(str(output_path), mode="w") as container:
+-        stream = container.add_stream("libx264", rate=fps)
++        stream = container.add_stream("libx264rgb" if lossless_rgb else "libx264", rate=fps)
+         stream.width = width
+         stream.height = height
+-        stream.pix_fmt = "yuv420p"
+-        stream.options = {"crf": str(crf), "preset": preset}
++        stream.pix_fmt = "rgb24" if lossless_rgb else "yuv420p"
++        stream.options = {"crf": "0" if lossless_rgb else str(crf), "preset": preset}
+         for index, rgb in enumerate(itertools.chain((first,), iterator)):
+             if rgb.shape != first.shape:
+--- a/fdanyone/model/vae.py
++++ b/fdanyone/model/vae.py
+@@ -261,5 +261,5 @@
+                 video_root / f"{camera_id:02d}.mp4",
+                 fps,
+-                crf=INFERENCE.target_h264_crf,
++                lossless_rgb=True,
+                 preset=INFERENCE.h264_preset,
+             )
+--- a/fdanyone/reconstruction/prepare.py
++++ b/fdanyone/reconstruction/prepare.py
+@@ -21,5 +21,5 @@
+     from fdanyone.foreground import iter_foreground_masks
+ 
+-    paths = sorted(images.glob("*/*.jpg"))
++    paths = sorted(images.glob("*/*.png"))
+ 
+     def frames():
+@@ -73,5 +73,5 @@
+                     if frame.pts is None or Fraction(frame.pts) * frame.time_base != Fraction(index) / fps:
+                         raise ValueError(f"PTS mismatch: {video}, frame {index}")
+-                    if not cv2.imwrite(str(folder / f"{index:06d}.jpg"), image, [cv2.IMWRITE_JPEG_QUALITY, 95]):
++                    if not cv2.imwrite(str(folder / f"{index:06d}.png"), image, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
+                         raise OSError(f"Could not write decoded frame {index} from {video}")
+                     decoded += 1
+--- a/fdanyone/reconstruction/data.py
++++ b/fdanyone/reconstruction/data.py
+@@ -99,5 +99,5 @@
+ class TrainingData:
+     metadata_file = "metadata.json"
+-    image_suffix = ".jpg"
++    image_suffix = ".png"
+     metadata_fields = {"fps", "frames", "source_identity"}
+ 
+--- a/fdanyone/reconstruction/pipeline.py
++++ b/fdanyone/reconstruction/pipeline.py
+@@ -20,5 +20,5 @@
+     records = json.loads((result / "cameras.json").read_text())["cameras"]
+     videos = read_target_videos(result, records)
+-    digest = hashlib.sha256()
++    digest = hashlib.sha256(b"lossless-rgb-png-v1")
+     for path in (result / "metadata.json", result / "cameras.json", *videos):
+         digest.update(str(path.relative_to(result)).encode())
