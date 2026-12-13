@@ -131,6 +131,24 @@ to the face over the second half. Keep the tab in front: browsers throttle backg
 ffmpeg -framerate 30 -i out/_turntable/<name>/%04d.png -c:v libx264 -crf 16 -pix_fmt yuv420p <name>.mp4
 ```
 
+## Optional 4D motion
+
+[Play Curls in the gallery](https://vochsel.com/splats/curls-4d) or try the same scene locally.
+Scrub to a blink, then drag to orbit that instant. Use **Tracked eyes** and **View color** to compare.
+The demo downloads about 66 MB once and runs in WebGL 2. It needs no Modal account.
+
+```bash
+uv run experiments/anim4d/fetch_demo.py
+pnpm --dir viewer dev --port 5197
+# http://localhost:5197/anyone.html?demo=curls
+```
+
+The main workflow still makes a static splat from an image. Motion has its own
+[viewer and training instructions](experiments/anim4d/README.md). The experiment starts
+from a talking video, generates 24 views with [4DAnyone](https://arxiv.org/abs/2608.20335),
+then fits time-varying Gaussians. See the [comparison](experiments/anim4d/RESULTS.md) for
+the six-view face pass, tracked eyes, limitations, and model terms.
+
 ## Cleaning up a result
 
 Drag the `.ply` into [SuperSplat](https://superspl.at/editor) to delete leftover floaters, then export a compressed
@@ -151,7 +169,7 @@ pipeline/
   train_tiles.py   aligns the head close-up to the full body and cross-fades them (runs on Modal)
   slim_ply.py      smaller PLYs for the viewer
 viewer/            three.js + Spark viewer and a live runs page
-experiments/       the routes that didn't make it (including refine/: re-render and sharpen), and NOTES.md
+experiments/       optional anim4d/ motion lab, earlier routes and NOTES.md
 ```
 
 ## Known issues

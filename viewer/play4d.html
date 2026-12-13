@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="data:,">
+  <title>splat-people · 4D</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #111114; color: #ddd; font: 13px/1.4 ui-sans-serif, system-ui, sans-serif; overflow: hidden; }
+    canvas { display: block; touch-action: none; }
+    #ui { position: fixed; left: 14px; bottom: 14px; right: 14px; display: flex; gap: 10px; align-items: center; z-index: 2; }
+    #ui button, #ui select { background: #1c1c21; color: #ddd; border: 1px solid #2f2f36; border-radius: 8px; padding: 6px 10px; font: inherit; cursor: pointer; }
+    #ui { flex-wrap: wrap; }
+    #ui a { color: #abe3cd; }
+    #ui input[type=range] { flex: 1; min-width: 100px; }
+    #status { max-width: 64vw; }
+    @media(max-width: 700px) { #ui { background: #111114dd; padding: 8px; gap: 6px; } }
+    #ui label { color: #999; display: flex; gap: 5px; align-items: center; }
+    #status { position: fixed; left: 14px; top: 12px; color: #888; z-index: 2; }
+    #ref { position: fixed; right: 14px; top: 12px; width: 22vw; max-width: 320px; border-radius: 8px; z-index: 2; opacity: 0.95; }
+  </style>
+</head>
+<body>
+<div id="status">loading…</div>
+<video id="ref" muted playsinline></video>
+<div id="ui">
+  <select id="runs" aria-label="Experiment"></select>
+  <a id="strip">Input + views ↗</a>
+  <a href="/anyone.html">4DAnyone ↗</a>
+  <button id="play">❚❚</button>
+  <input id="time" type="range" min="0" max="80" step="0.01" value="0" />
+  <span id="tlabel">0.00 s</span>
+  <label><input id="pingpong" type="checkbox" checked /> ping-pong</label>
+  <select id="speed"><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option></select>
+  <label><input id="showref" type="checkbox" checked /> video</label>
+  <label><input id="colour" type="checkbox" checked /> colour curves</label>
+</div>
+<script type="module">
+  // Real-time playback of an animated splat from experiments/anim4d/train4d.py (not a skeleton: learned motion bases
+  // plus a colour curve, and optionally an offset curve, for every splat).
+  // URL: /play4d.html?run=talk-A   (files in public/anim/<run>/: canon.ply, anim.json, anim.bin; video <clip>.mp4)
+  import * as THREE from "three";
+  import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+  import { SparkRenderer, SplatMesh, SplatSkinning, dyno } from "@sparkjsdev/spark";
+
+  const $ = (id) => document.getElementById(id);
+  const q = new URLSearchParams(location.search);
+  const RUN = q.get("run") || "talk-A";
+  if (!/^[a-z0-9_-]+-[a-z0-9]+$/i.test(RUN)) throw new Error("Invalid run name");
+  const catalog = await fetch("/anim/index.json").then(r => r.json()).catch(() => []);
+  for (const run of new Set([RUN, ...catalog])) $("runs").add(new Option(run, run));
+  $("runs").onchange = () => {
+    q.set("run", $("runs").value);
+    q.set("frame", String(Math.round(t)));
+    location.search = q.toString();
+  };
+  const DIR = `/anim/${RUN}`;
+
+  const renderer = new THREE.WebGLRenderer({ antialias: false });
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.setClearColor(0x111114, 1);
+  document.body.appendChild(renderer.domElement);
+  const scene = new THREE.Scene();
+  scene.add(new SparkRenderer({ renderer }));
+  const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.01, 100);
+  const controls = new OrbitControls(camera, renderer.domElement);
+  addEventListener("resize", () => {
+    renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  });
+
+  $("strip").href = DIR + "/preview.mp4";
+  $("status").textContent = "Load local exports with experiments/anim4d/recover.py";
+  const meta = await (await fetch(`${DIR}/anim.json`)).json();
+  const bin = await (await fetch(`${DIR}/anim.bin`)).arrayBuffer();
+  const { N, T, K, rc, rp, planes } = meta;
+
+  $("time").max = T - 1;
+  const mesh = new SplatMesh({ url: `${DIR}/canon.ply`, enableLod: false, extSplats: true,
+    onProgress: (e) => ($("status").textContent = e.total ? `loading ${RUN}… ${Math.round(100 * e.loaded / e.total)}%` : "loading…") });
+  mesh.matrixAutoUpdate = false;
+  mesh.matrix.fromArray(meta.matrix);
+  scene.add(mesh);
+  await mesh.initialized;
+  if (mesh.numSplats !== N) console.warn(`splat count ${mesh.numSplats} != ${N}`);
+
+  // motion bases -> Spark's dual-quaternion skinning (rest = identity; each base hands over its whole rigid motion)
+  const skinning = new SplatSkinning({ mesh, numBones: K, mode: "dual_quaternion" });
+  skinning.skinData.set(new Uint16Array(bin, 0, N * 4));
+  skinning.skinTexture.needsUpdate = true;
+  for (let k = 0; k < K; k++) skinning.setRestQuatPos(k, new THREE.Quaternion(), new THREE.Vector3());
+  mesh.skinning = skinning;
+
+  // per-splat curves (DCT in time, value at t=0 removed): colour, then offset; half floats, `planes` texels per splat
+  const W = 2048, texels = N * planes, Ht = Math.ceil(texels / W);
+  const half = new Uint16Array(W * Ht * 4);
+  half.set(new Uint16Array(bin, meta.skinBytes, texels * 4));
+  const curves = new THREE.DataTexture(half, W, Ht, THREE.RGBAFormat, THREE.HalfFloatType);
+  curves.needsUpdate = true;
+  const { Dyno, DynoUniform, Gsplat, dynoBlock, unindentLines } = dyno;
+  const unindent = (s) => unindentLines(s).join("\n");
+  const Anim4D = { type: "Anim4D" };
+  const defineAnim4D = unindent(`
+    struct Anim4D { int numSplats; int planes; int rc; int rp; float t; float T; float colour; sampler2D curves; };
+  `);
+  const defineApply = unindent(`
+    float anim4dBasis(int j, float t, float T) {
+      return cos(3.14159265 * float(j) * (t + 0.5) / T) - cos(3.14159265 * float(j) * 0.5 / T);
+    }
+    void applyAnim4D(Anim4D a, int i, inout vec3 center, inout vec4 rgba) {
+      if (i < 0 || i >= a.numSplats) return;
+      int w = textureSize(a.curves, 0).x;
+      vec3 dc = vec3(0.0), dp = vec3(0.0);
+      int nc = a.rc * 3, np = a.rp * 3;
+      for (int p = 0; p < a.planes; p++) {
+        int ti = i * a.planes + p;
+        vec4 v = texelFetch(a.curves, ivec2(ti % w, ti / w), 0);
+        for (int c = 0; c < 4; c++) {
+          int m = p * 4 + c;
+          if (m < nc) {
+            dc[m % 3] += v[c] * anim4dBasis(m / 3 + 1, a.t, a.T);
+          } else if (m < nc + np) {
+            int m2 = m - nc;
+            dp[m2 % 3] += v[c] * anim4dBasis(m2 / 3 + 1, a.t, a.T);
+          }
+        }
+      }
+      center += dp;
+      rgba.rgb = clamp(rgba.rgb + a.colour * 0.15 * tanh(dc), 0.0, 1.0);  // as train4d.py colours()
+    }
+  `);
+  const uniform = new DynoUniform({ key: "anim4d", type: Anim4D, globals: () => [defineAnim4D],
+    value: { numSplats: N, planes, rc, rp, t: 0, T, colour: 1, curves } });
+  mesh.objectModifier = dynoBlock({ gsplat: Gsplat }, { gsplat: Gsplat }, ({ gsplat }) => {
+    const d = new Dyno({
+      inTypes: { gsplat: Gsplat, anim: Anim4D }, outTypes: { gsplat: Gsplat },
+      globals: () => [defineAnim4D, defineApply],
+      inputs: { gsplat, anim: uniform },
+      statements: ({ inputs, outputs }) => unindentLines(`
+        ${outputs.gsplat} = ${inputs.gsplat};
+        if (isGsplatActive(${outputs.gsplat}.flags)) {
+          applyAnim4D(${inputs.anim}, ${outputs.gsplat}.index, ${outputs.gsplat}.center, ${outputs.gsplat}.rgba);
+        }
+      `),
+    });
+    return { gsplat: d.outputs.gsplat };
+  });
+  mesh.updateGenerator();
+
+  const qa = new THREE.Quaternion(), qb = new THREE.Quaternion(), pa = new THREE.Vector3(), pb = new THREE.Vector3();
+  function setTime(t) {
+    t = Math.min(Math.max(t, 0), T - 1);
+    const f0 = Math.floor(t), f1 = Math.min(f0 + 1, T - 1), s = t - f0;
+    const A = meta.frames[f0], B = meta.frames[f1];
+    for (let k = 0; k < K; k++) {
+      const o = k * 7;
+      qa.set(A[o], A[o + 1], A[o + 2], A[o + 3]); qb.set(B[o], B[o + 1], B[o + 2], B[o + 3]);
+      pa.set(A[o + 4], A[o + 5], A[o + 6]); pb.set(B[o + 4], B[o + 5], B[o + 6]);
+      skinning.setBoneQuatPos(k, qa.slerp(qb, s), pa.lerp(pb, s));
+    }
+    skinning.updateBones();
+    uniform.value.t = t;
+    uniform.value.colour = $("colour").checked ? 1 : 0;
+    mesh.needsUpdate = true;
+    $("time").value = t;
+    $("tlabel").textContent = `Frame ${Math.round(t)} / ${T - 1}`;
+    if (ref.readyState >= 1) ref.currentTime = Math.round(t) / meta.fps;
+  }
+
+  const tgt = new THREE.Vector3(0, 0.95, 0);
+  camera.position.fromArray(meta.camera);
+  camera.position.sub(tgt).multiplyScalar(1.15).add(tgt); // the whole body in view
+  controls.target.copy(tgt);
+  controls.update();
+
+  const ref = $("ref");
+  ref.src = `/anim/${RUN.replace(/-[A-Za-z0-9]+$/, "")}.mp4`;
+  $("showref").onchange = () => (ref.style.display = $("showref").checked ? "" : "none");
+  let playing = !q.has("frame"), t = Math.min(T - 1, Math.max(0, Number(q.get("frame")) || 0));
+  let dir = 1, last = performance.now();
+  ref.onloadedmetadata = () => { ref.currentTime = Math.round(t) / meta.fps; };
+  $("play").textContent = playing ? "❚❚" : "▶";
+  $("play").onclick = () => { playing = !playing; $("play").textContent = playing ? "❚❚" : "▶"; };
+  $("time").oninput = () => { t = +$("time").value; playing = false; $("play").textContent = "▶"; setTime(t); };
+  $("colour").onchange = () => setTime(t);
+  $("status").textContent = `${RUN} · ${N.toLocaleString()} splats · ${K} motion bases · colour ${rc}${rp ? ` · offsets ${rp}` : ""}`;
+
+  let frames = 0, fpsT = performance.now();
+  renderer.setAnimationLoop((now) => {
+    const dt = Math.min(0.1, (now - last) / 1000);
+    last = now;
+    if (playing) {
+      t += dir * dt * meta.fps * +$("speed").value;
+      if (t >= T - 1) { if ($("pingpong").checked) { t = T - 1; dir = -1; } else t = 0; }
+      if (t <= 0) { t = 0; dir = 1; }
+      setTime(t);
+    }
+    controls.update();
+    renderer.render(scene, camera);
+    frames++;
+    if (now - fpsT > 1000) { document.title = `4D · ${frames} fps`; frames = 0; fpsT = now; }
+  });
+  setTime(t);
+  window.__anim = { mesh, skinning, uniform, setTime, meta };
+</script>
+</body>
+</html>
